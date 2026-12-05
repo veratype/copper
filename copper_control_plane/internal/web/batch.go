@@ -238,6 +238,11 @@ func (s *Server) handleAPIInventoryZIP(w http.ResponseWriter, r *http.Request) {
 			missing = append(missing, srv.Name)
 			continue
 		}
+		body, err := enrichInventoryExportPayload(snap.Payload, srv)
+		if err != nil {
+			missing = append(missing, srv.Name+" (invalid inventory JSON)")
+			continue
+		}
 		name := sanitizeFilename(srv.Name)
 		if name == "" {
 			name = fmt.Sprintf("server-%d", id)
@@ -246,10 +251,7 @@ func (s *Server) handleAPIInventoryZIP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		_, _ = fw.Write([]byte(snap.Payload))
-		if !strings.HasSuffix(snap.Payload, "\n") {
-			_, _ = fw.Write([]byte("\n"))
-		}
+		_, _ = fw.Write(body)
 	}
 	if len(missing) > 0 {
 		fw, err := zw.Create("_missing.txt")

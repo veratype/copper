@@ -961,8 +961,9 @@ func (s *Server) handleActionConvertUEFI(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// handleExportInventory serves the last cached inventory from SQLite (no Redfish call).
-// Run Inventory first to refresh the cache. Suitable for serial curl downloads.
+// handleExportInventory serves the last cached inventory from SQLite (no Redfish call),
+// enriched with the server's provisioned OS network fields. Run Inventory first to
+// refresh the cache. Suitable for serial curl downloads.
 func (s *Server) handleExportInventory(w http.ResponseWriter, r *http.Request) {
 	srv, err := s.serverFromPath(r)
 	if err != nil {
@@ -978,6 +979,11 @@ func (s *Server) handleExportInventory(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no cached inventory; click Inventory first", http.StatusNotFound)
 		return
 	}
+	body, err := enrichInventoryExportPayload(snap.Payload, srv)
+	if err != nil {
+		http.Error(w, "cached inventory is not valid JSON: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	name := sanitizeFilename(srv.Name)
 	if name == "" {
 		name = fmt.Sprintf("server-%d", srv.ID)
@@ -987,10 +993,7 @@ func (s *Server) handleExportInventory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Copper-Fetched-At", snap.FetchedAt.UTC().Format(time.RFC3339))
-	_, _ = w.Write([]byte(snap.Payload))
-	if !strings.HasSuffix(snap.Payload, "\n") {
-		_, _ = w.Write([]byte("\n"))
-	}
+	_, _ = w.Write(body)
 }
 
 func (s *Server) runAction(w http.ResponseWriter, r *http.Request, kind string, persist bool, fn func(*store.Server) (json.RawMessage, error)) {
