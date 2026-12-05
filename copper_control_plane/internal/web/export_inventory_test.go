@@ -14,6 +14,7 @@ func TestEnrichInventoryExportPayload(t *testing.T) {
 		ProvisionedIPCIDR:   "10.0.0.20/24",
 		ProvisionedGW:       "10.0.0.1",
 		ProvisionedDNS:      "1.1.1.1, 8.8.8.8",
+		Labels:              []string{"prod", "gpu", "rack-1"},
 	}
 	raw := `{
   "system": {"name": "host"},
@@ -38,6 +39,13 @@ func TestEnrichInventoryExportPayload(t *testing.T) {
 	}
 	if root["provisioned_dns"] != "1.1.1.1, 8.8.8.8" {
 		t.Fatalf("dns %v", root["provisioned_dns"])
+	}
+	labels, ok := root["labels"].([]any)
+	if !ok || len(labels) != 3 {
+		t.Fatalf("labels %v", root["labels"])
+	}
+	if labels[0] != "prod" || labels[1] != "gpu" || labels[2] != "rack-1" {
+		t.Fatalf("labels order/content %v", labels)
 	}
 	sys, _ := root["system"].(map[string]any)
 	if sys["name"] != "host" {
@@ -64,6 +72,13 @@ func TestEnrichInventoryExportPayloadEmptyFields(t *testing.T) {
 		if root[k] != "" {
 			t.Fatalf("%s want empty, got %v", k, root[k])
 		}
+	}
+	labels, ok := root["labels"].([]any)
+	if !ok {
+		t.Fatalf("labels type %T", root["labels"])
+	}
+	if len(labels) != 0 {
+		t.Fatalf("want empty labels array, got %v", labels)
 	}
 }
 
