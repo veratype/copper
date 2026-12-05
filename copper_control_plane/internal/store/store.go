@@ -49,6 +49,7 @@ const (
 
 	SourceManual = "manual"
 	SourceImport = "import"
+	SourceNetBox = "netbox"
 )
 
 type Store struct {

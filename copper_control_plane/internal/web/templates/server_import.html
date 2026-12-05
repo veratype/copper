@@ -1,15 +1,15 @@
 {{define "content"}}
-<section class="narrow">
-  <h1>Import servers (CSV)</h1>
+<section class="import-page">
+  <h1>Import data</h1>
   <p class="muted">
     Declared inventory only — rows are not assumed online. Bind later by
-    <strong>Probe</strong> (Redfish with the imported user/pass once a BMC IP is known)
+    <strong>Probe</strong> (Redfish with stored BMC credentials once a BMC IP is known)
     or by OOB DHCP on <code>copper_bmc</code> matching MAC / BMC IP. Until bound,
     Inventory / Boot / Virtual media / Reboot stay locked.
   </p>
 
   <div class="panel stack">
-    <h2>Required columns</h2>
+    <h2>Import from CSV</h2>
     <pre class="result">{{.CSVSample}}</pre>
     <p class="muted">
       <code>username</code> and <code>password</code> are required.
@@ -18,14 +18,154 @@
       Optional Deploy fields: <code>provisioned_hostname</code>, <code>provisioned_ip_cidr</code>,
       <code>provisioned_gw</code>, <code>provisioned_dns</code> — when set, Deploy OS prefers them over the form.
     </p>
+    <form method="post" action="/servers/import" enctype="multipart/form-data" class="stack">
+      <label>CSV file
+        <input type="file" name="csv" accept=".csv,text/csv" required>
+      </label>
+      <button type="submit">Import CSV</button>
+    </form>
   </div>
 
-  <form method="post" action="/servers/import" enctype="multipart/form-data" class="stack panel">
-    <label>CSV file
-      <input type="file" name="csv" accept=".csv,text/csv" required>
-    </label>
-    <button type="submit">Import</button>
-  </form>
+  <div class="panel stack">
+    <h2>Import from NetBox</h2>
+    <p class="muted">
+      Pull devices via the NetBox REST API, map fields into Copper columns, and apply the same declared-import rules as CSV.
+      NetBox typically has no BMC secrets — set a datacenter-wide default iDRAC/iLO/IPMI username and password below.
+    </p>
+
+    {{with .NetBox}}
+    <form method="post" class="stack" id="netbox-import-form">
+      <h3 class="import-subhead">Connection</h3>
+      <div class="import-grid">
+        <label>NetBox URL
+          <input name="nb_base_url" value="{{.BaseURL}}" placeholder="https://netbox.example.com" spellcheck="false" autocomplete="off">
+        </label>
+        <label>API token
+          <input name="nb_token" type="password" value="" placeholder="{{if .Token}}•••••••• (leave blank to keep){{else}}token{{end}}" spellcheck="false" autocomplete="off">
+        </label>
+      </div>
+      <label class="check"><input type="checkbox" name="nb_insecure" value="1" {{if .Insecure}}checked{{end}}> Skip TLS verify (lab only)</label>
+
+      <h3 class="import-subhead">Default BMC credentials</h3>
+      <p class="muted">Applied to every imported device (iDRAC / iLO / IPMI / BMC). Required for NetBox import.</p>
+      <div class="import-grid">
+        <label>BMC username
+          <input name="nb_bmc_username" value="{{.DefaultBMCUsername}}" placeholder="root" spellcheck="false" autocomplete="off">
+        </label>
+        <label>BMC password
+          <input name="nb_bmc_password" type="password" value="" placeholder="{{if .DefaultBMCPassword}}•••••••• (leave blank to keep){{else}}password{{end}}" spellcheck="false" autocomplete="new-password">
+        </label>
+      </div>
+
+      <h3 class="import-subhead">Filters (optional)</h3>
+      <div class="import-grid">
+        <label>Site slug
+          <input name="nb_filter_site" value="{{.FilterSite}}" placeholder="dc1" spellcheck="false">
+        </label>
+        <label>Tag slug
+          <input name="nb_filter_tag" value="{{.FilterTag}}" placeholder="baremetal" spellcheck="false">
+        </label>
+        <label>Device role slug
+          <input name="nb_filter_role" value="{{.FilterRole}}" placeholder="server" spellcheck="false">
+        </label>
+        <label>Status
+          <input name="nb_filter_status" value="{{.FilterStatus}}" placeholder="active" spellcheck="false">
+        </label>
+      </div>
+
+      <h3 class="import-subhead">Field mapping</h3>
+      <p class="muted">
+        Primary source is tried first; fallback only if primary is empty.
+        Choose <strong>Custom field…</strong> and enter the NetBox custom field key (e.g. <code>host_cidr</code>).
+      </p>
+      <div class="map-table-wrap">
+        <table class="map-table">
+          <thead>
+            <tr>
+              <th>Copper field</th>
+              <th>Primary source</th>
+              <th>Custom field key</th>
+              <th>Fallback source</th>
+              <th>Fallback key</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{$srcs := $.NetBoxSources}}
+            {{$p := nbPrimary .FieldMap.ChassisID}}{{$f := nbFallback .FieldMap.ChassisID}}
+            <tr>
+              <td><code>chassis_id</code></td>
+              <td><select name="map_chassis_primary">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $p.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_chassis_primary_key" value="{{$p.Key}}" placeholder="cf key" spellcheck="false"></td>
+              <td><select name="map_chassis_fallback">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $f.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_chassis_fallback_key" value="{{$f.Key}}" placeholder="cf key" spellcheck="false"></td>
+            </tr>
+            {{$p = nbPrimary .FieldMap.BMCIP}}{{$f = nbFallback .FieldMap.BMCIP}}
+            <tr>
+              <td><code>bmc_ip</code></td>
+              <td><select name="map_bmc_ip_primary">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $p.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_bmc_ip_primary_key" value="{{$p.Key}}" placeholder="cf key" spellcheck="false"></td>
+              <td><select name="map_bmc_ip_fallback">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $f.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_bmc_ip_fallback_key" value="{{$f.Key}}" placeholder="cf key" spellcheck="false"></td>
+            </tr>
+            {{$p = nbPrimary .FieldMap.MAC}}{{$f = nbFallback .FieldMap.MAC}}
+            <tr>
+              <td><code>mac_address</code></td>
+              <td><select name="map_mac_primary">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $p.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_mac_primary_key" value="{{$p.Key}}" placeholder="cf key" spellcheck="false"></td>
+              <td><select name="map_mac_fallback">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $f.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_mac_fallback_key" value="{{$f.Key}}" placeholder="cf key" spellcheck="false"></td>
+            </tr>
+            {{$p = nbPrimary .FieldMap.ProvisionedHostname}}{{$f = nbFallback .FieldMap.ProvisionedHostname}}
+            <tr>
+              <td><code>provisioned_hostname</code></td>
+              <td><select name="map_prov_host_primary">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $p.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_prov_host_primary_key" value="{{$p.Key}}" placeholder="cf key" spellcheck="false"></td>
+              <td><select name="map_prov_host_fallback">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $f.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_prov_host_fallback_key" value="{{$f.Key}}" placeholder="cf key" spellcheck="false"></td>
+            </tr>
+            {{$p = nbPrimary .FieldMap.ProvisionedIPCIDR}}{{$f = nbFallback .FieldMap.ProvisionedIPCIDR}}
+            <tr>
+              <td><code>provisioned_ip_cidr</code></td>
+              <td><select name="map_prov_ip_primary">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $p.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_prov_ip_primary_key" value="{{$p.Key}}" placeholder="cf key" spellcheck="false"></td>
+              <td><select name="map_prov_ip_fallback">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $f.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_prov_ip_fallback_key" value="{{$f.Key}}" placeholder="cf key" spellcheck="false"></td>
+            </tr>
+            {{$p = nbPrimary .FieldMap.ProvisionedGW}}{{$f = nbFallback .FieldMap.ProvisionedGW}}
+            <tr>
+              <td><code>provisioned_gw</code></td>
+              <td><select name="map_prov_gw_primary">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $p.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_prov_gw_primary_key" value="{{$p.Key}}" placeholder="cf key" spellcheck="false"></td>
+              <td><select name="map_prov_gw_fallback">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $f.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_prov_gw_fallback_key" value="{{$f.Key}}" placeholder="cf key" spellcheck="false"></td>
+            </tr>
+            {{$p = nbPrimary .FieldMap.ProvisionedDNS}}{{$f = nbFallback .FieldMap.ProvisionedDNS}}
+            <tr>
+              <td><code>provisioned_dns</code></td>
+              <td><select name="map_prov_dns_primary">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $p.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_prov_dns_primary_key" value="{{$p.Key}}" placeholder="cf key" spellcheck="false"></td>
+              <td><select name="map_prov_dns_fallback">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $f.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_prov_dns_fallback_key" value="{{$f.Key}}" placeholder="cf key" spellcheck="false"></td>
+            </tr>
+            {{$p = nbPrimary .FieldMap.Labels}}{{$f = nbFallback .FieldMap.Labels}}
+            <tr>
+              <td><code>labels</code></td>
+              <td><select name="map_labels_primary">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $p.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_labels_primary_key" value="{{$p.Key}}" placeholder="cf key" spellcheck="false"></td>
+              <td><select name="map_labels_fallback">{{range $srcs}}<option value="{{.Value}}" {{if eq .Value $f.Kind}}selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+              <td><input name="map_labels_fallback_key" value="{{$f.Key}}" placeholder="cf key" spellcheck="false"></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="actions">
+        <button type="submit" formaction="/servers/import/netbox/save">Save NetBox settings</button>
+        <button type="submit" formaction="/servers/import/netbox">Import from NetBox</button>
+      </div>
+    </form>
+    {{end}}
+  </div>
 
   {{if .ImportResult}}
   <div class="panel">
@@ -38,7 +178,7 @@
       {{end}}
     </ul>
     {{end}}
-    <p><a href="/">Back to servers</a></p>
+    <p><a href="/" data-copper-nav>Back to servers</a></p>
   </div>
   {{end}}
 </section>

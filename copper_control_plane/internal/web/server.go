@@ -87,9 +87,14 @@ type pageData struct {
 	HostNICCount     int
 	HostBoundCount   int // servers with at least one live lease
 
-	// CSV import
-	ImportResult *csvImportResult
-	CSVSample    string
+	// Import data (CSV + NetBox)
+	ImportResult  *csvImportResult
+	CSVSample     string
+	NetBox        store.NetBoxImportSettings
+	NetBoxSources []struct {
+		Value string
+		Label string
+	}
 
 	// Mount ISO: agent OOB media library
 	MediaFiles   []mediaFileRow
@@ -174,6 +179,12 @@ type leaseRow struct {
 
 var templateFuncs = template.FuncMap{
 	"add": func(a, b int) int { return a + b },
+	"nbPrimary": func(srcs []store.NetBoxFieldSource) store.NetBoxFieldSource {
+		return store.PrimarySource(srcs)
+	},
+	"nbFallback": func(srcs []store.NetBoxFieldSource) store.NetBoxFieldSource {
+		return store.FallbackSource(srcs)
+	},
 }
 
 func New(cfg *config.Config, st *store.Store, ag *agent.Client, localDHCP *copper_dhcp.Manager, localAct *activity.Buffer, dataMedia *datamedia.Manager, jobReg *jobs.Registry, templatesFS, staticFS fs.FS) (*Server, error) {
@@ -249,6 +260,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /servers/new", s.auth(s.handleServerNewPost))
 	mux.Handle("GET /servers/import", s.auth(s.handleServerImportGet))
 	mux.Handle("POST /servers/import", s.auth(s.handleServerImportPost))
+	mux.Handle("POST /servers/import/netbox/save", s.auth(s.handleNetBoxImportSave))
+	mux.Handle("POST /servers/import/netbox", s.auth(s.handleNetBoxImportPost))
 	mux.Handle("POST /servers/sync-dhcp", s.auth(s.handleServersSyncDHCP))
 	mux.Handle("GET /servers/{id}", s.auth(s.handleServerDetail))
 	mux.Handle("GET /servers/{id}/edit", s.auth(s.handleServerEditGet))
@@ -471,66 +484,6 @@ rack1-node3,,,admin,secret,node-03,10.0.0.13/24,10.0.0.1,"1.1.1.1, 8.8.8.8","pro
 ,192.168.10.50,,root,changeme,,,,,gpu
 ,,aa:bb:cc:dd:ee:01,ilo,password,,,,,
 `
-
-func (s *Server) handleServerImportGet(w http.ResponseWriter, _ *http.Request) {
-	s.render(w, "server_import.html", pageData{
-		Title:     "Import servers",
-		Authed:    true,
-		CSVSample: csvSample,
-	})
-}
-
-func (s *Server) handleServerImportPost(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		s.render(w, "server_import.html", pageData{
-			Title: "Import servers", Authed: true, CSVSample: csvSample,
-			Error: "invalid upload: " + err.Error(),
-		})
-		return
-	}
-	file, _, err := r.FormFile("csv")
-	if err != nil {
-		s.render(w, "server_import.html", pageData{
-			Title: "Import servers", Authed: true, CSVSample: csvSample,
-			Error: "choose a CSV file",
-		})
-		return
-	}
-	defer file.Close()
-
-	rows, parseRes := parseServersCSV(file)
-	if parseRes.ParseErr != "" {
-		s.render(w, "server_import.html", pageData{
-			Title: "Import servers", Authed: true, CSVSample: csvSample,
-			Error: parseRes.ParseErr, ImportResult: &parseRes,
-		})
-		return
-	}
-	applyRes := s.applyCSVRows(rows)
-	applyRes.RowErrs = append(parseRes.RowErrs, applyRes.RowErrs...)
-
-	// Immediately try to bind against current OOB leases.
-	bind := s.reconcileOOBDHCP()
-	flash := fmt.Sprintf("Import: %d created, %d updated, %d row error(s).",
-		applyRes.Created, applyRes.Updated, len(applyRes.RowErrs))
-	if bind.Error == "" {
-		flash += fmt.Sprintf(" DHCP bind: %d matched (%d updated).", bind.Bound, bind.Updated)
-	} else {
-		flash += " DHCP bind skipped: " + bind.Error
-	}
-
-	if applyRes.Created+applyRes.Updated == 0 && len(applyRes.RowErrs) > 0 {
-		s.render(w, "server_import.html", pageData{
-			Title: "Import servers", Authed: true, CSVSample: csvSample,
-			Error: "no rows imported", ImportResult: &applyRes,
-		})
-		return
-	}
-	s.render(w, "server_import.html", pageData{
-		Title: "Import servers", Authed: true, CSVSample: csvSample,
-		Flash: flash, ImportResult: &applyRes,
-	})
-}
 
 func (s *Server) handleServerNewGet(w http.ResponseWriter, _ *http.Request) {
 	allLabels, _ := s.store.ListLabels()

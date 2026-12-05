@@ -239,7 +239,7 @@ Auth: cookie session after login with `master_password`.
 |------|-------|----------|
 | Auth | `/login`, `/logout` | Master password gate |
 | Servers | `/`, `/servers`, `/servers/new`, `/servers/{id}`, edit/delete | CRUD inventory |
-| Import | `/servers/import` | CSV declared inventory (`chassis_id,bmc_ip,mac_address,username,password`) |
+| Import | `/servers/import` | Declared inventory from CSV or NetBox (field map + default BMC creds) |
 | Sync | `POST /servers/sync-dhcp` | Match OOB DHCP leases → fill MAC/IP, mark `bound` |
 | Actions (forms) | `POST .../actions/{probe,inventory,boot,virtual-media,reset,mount,…}` | Sync Redfish under **per-server lock** |
 | Actions (API) | `POST /api/servers/{id}/actions/{probe,inventory,reset,mount,detect-raid}` | **Enqueue** jobs |

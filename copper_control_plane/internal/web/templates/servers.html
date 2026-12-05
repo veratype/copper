@@ -6,7 +6,7 @@
       <p class="muted">Agent: <code>{{.AgentURL}}</code>{{if eq .AgentMode "poll"}}{{if .AgentLastSeen}} — last seen <code>{{.AgentLastSeen}}</code>{{if .AgentOS}} ({{.AgentOS}}){{end}}{{end}}{{end}}</p>
     </div>
     <div class="actions">
-      <a class="btn" href="/servers/import">Import CSV</a>
+      <a class="btn" href="/servers/import">Import data</a>
       <a class="btn" href="/servers/new">Add server</a>
       <form method="post" action="/servers/sync-dhcp" class="busy" data-busy="Syncing OOB DHCP + LLDP…">
         <button type="submit">Sync OOB DHCP + LLDP</button>
@@ -87,7 +87,7 @@
   </form>
 
   {{if not .Servers}}
-  <p class="empty">{{if .FilterActive}}No servers match these filters. <a href="/">Clear filters</a>.{{else}}No servers yet. Add BMC endpoints manually or <a href="/servers/import">import a CSV</a>. Imported rows stay <em>declared</em> until you Probe with credentials or OOB DHCP matches MAC/IP.{{end}}</p>
+  <p class="empty">{{if .FilterActive}}No servers match these filters. <a href="/">Clear filters</a>.{{else}}No servers yet. Add BMC endpoints manually or <a href="/servers/import">import data</a> (CSV / NetBox). Imported rows stay <em>declared</em> until you Probe with credentials or OOB DHCP matches MAC/IP.{{end}}</p>
   {{else}}
   <div class="batch-bar" id="batch-bar">
     <div class="batch-select">
@@ -250,7 +250,7 @@
           {{else}}
           <span class="badge badge-bound">bound</span>
           {{end}}
-          {{if eq $srv.Source "import"}}<span class="muted"> · csv</span>{{end}}
+          {{if eq $srv.Source "import"}}<span class="muted"> · csv</span>{{else if eq $srv.Source "netbox"}}<span class="muted"> · netbox</span>{{end}}
         </td>
         <td class="data-ip-cell" title="Live Data DHCP lease — SSH / RAID / deploy target">
           {{with index $.DataIPs $srv.ID}}

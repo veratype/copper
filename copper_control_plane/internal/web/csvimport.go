@@ -220,6 +220,10 @@ func validateCSVRow(line int, rec []string, col map[string]int) (csvImportRow, e
 }
 
 func (s *Server) applyCSVRows(rows []csvImportRow) csvImportResult {
+	return s.applyImportRows(rows, store.SourceImport, "imported from CSV")
+}
+
+func (s *Server) applyImportRows(rows []csvImportRow, source, notes string) csvImportResult {
 	var result csvImportResult
 	for _, row := range rows {
 		existing, err := s.findImportMatch(row)
@@ -229,6 +233,9 @@ func (s *Server) applyCSVRows(rows []csvImportRow) csvImportResult {
 		}
 		if existing != nil {
 			updated := mergeImportInto(existing, row)
+			if source != "" && updated.Source == "" {
+				updated.Source = source
+			}
 			if err := s.store.UpdateServer(*updated); err != nil {
 				result.RowErrs = append(result.RowErrs, csvRowError{Line: row.Line, Err: err.Error()})
 				continue
@@ -242,7 +249,7 @@ func (s *Server) applyCSVRows(rows []csvImportRow) csvImportResult {
 			result.Updated++
 			continue
 		}
-		srv := serverFromCSVRow(row)
+		srv := serverFromImportRow(row, source, notes)
 		id, err := s.store.CreateServer(srv)
 		if err != nil {
 			result.RowErrs = append(result.RowErrs, csvRowError{Line: row.Line, Err: err.Error()})
@@ -282,6 +289,10 @@ func (s *Server) findImportMatch(row csvImportRow) (*store.Server, error) {
 }
 
 func serverFromCSVRow(row csvImportRow) store.Server {
+	return serverFromImportRow(row, store.SourceImport, "imported from CSV")
+}
+
+func serverFromImportRow(row csvImportRow, source, notes string) store.Server {
 	name := row.ChassisID
 	if name == "" {
 		name = row.MAC
@@ -292,6 +303,9 @@ func serverFromCSVRow(row csvImportRow) store.Server {
 	endpoint := ""
 	if row.BMCIP != "" {
 		endpoint = store.EndpointFromIP(row.BMCIP)
+	}
+	if source == "" {
+		source = store.SourceImport
 	}
 	return store.Server{
 		Name:                name,
@@ -306,8 +320,8 @@ func serverFromCSVRow(row csvImportRow) store.Server {
 		ProvisionedGW:       row.ProvisionedGW,
 		ProvisionedDNS:      row.ProvisionedDNS,
 		Status:              store.StatusDeclared,
-		Source:              store.SourceImport,
-		Notes:               "imported from CSV",
+		Source:              source,
+		Notes:               notes,
 	}
 }
 
