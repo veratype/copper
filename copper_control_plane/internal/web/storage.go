@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
@@ -441,52 +440,6 @@ func (s *Server) handleAPIStorageExecBatch(w http.ResponseWriter, r *http.Reques
 		out = append(out, row)
 	}
 	s.writeAPIJSON(w, http.StatusAccepted, map[string]any{"ok": true, "jobs": out})
-}
-
-func (s *Server) handleStoragePage(w http.ResponseWriter, r *http.Request) {
-	ids, err := parseStorageIDs(r)
-	if err != nil || len(ids) == 0 {
-		http.Error(w, "need server id(s)", http.StatusBadRequest)
-		return
-	}
-	type srvMeta struct {
-		ID      int64    `json:"id"`
-		Name    string   `json:"name"`
-		Family  string   `json:"family"`
-		Tool    string   `json:"tool"`
-		Model   string   `json:"model"`
-		DataIP  string   `json:"data_ip"`
-		OK      bool     `json:"ok"`
-		Labels  []string `json:"labels,omitempty"`
-	}
-	metas := make([]srvMeta, 0, len(ids))
-	for _, id := range ids {
-		srv, err := s.store.GetServer(id)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		d, _ := s.loadDetect(id)
-		// Live Data DHCP only — never the Detect snapshot's DataIP.
-		ip := ""
-		if hip, _, e := s.dataIPForServer(srv); e == nil {
-			ip = hip
-		}
-		metas = append(metas, srvMeta{
-			ID: srv.ID, Name: srv.Name, Family: string(d.Family), Tool: d.Tool,
-			Model: d.Model, DataIP: ip, Labels: srv.Labels,
-			OK: d.OK && d.Family != "" && d.Family != storage.FamilyUnknown && d.Family != storage.FamilyNone,
-		})
-	}
-	idsJSON, _ := json.Marshal(ids)
-	metaJSON, _ := json.Marshal(metas)
-	primary := metas[0]
-	s.render(w, "storage.html", pageData{
-		Title:       "Storage · " + primary.Name,
-		Authed:      true,
-		ServerIDs:   template.JS(idsJSON),
-		StorageMeta: template.JS(metaJSON),
-	})
 }
 
 func parseStorageIDs(r *http.Request) ([]int64, error) {

@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"time"
 
 	"copper_control_plane/internal/netbox"
 	"copper_control_plane/internal/store"
@@ -30,130 +29,12 @@ var netBoxSourceOptions = []struct {
 	{store.NetBoxSrcTags, "Tags → labels"},
 }
 
-func (s *Server) importPageData(nb store.NetBoxImportSettings, flash, errMsg string, result *csvImportResult) pageData {
-	return pageData{
-		Title:            "Import data",
-		Authed:           true,
-		CSVSample:        csvSample,
-		NetBox:           nb,
-		NetBoxSources:    netBoxSourceOptions,
-		Flash:            flash,
-		Error:            errMsg,
-		ImportResult:     result,
-	}
-}
-
 func (s *Server) loadNetBoxSettings() store.NetBoxImportSettings {
 	nb, err := s.store.GetNetBoxImportSettings()
 	if err != nil {
 		return store.DefaultNetBoxImportSettings()
 	}
 	return nb
-}
-
-func (s *Server) handleServerImportGet(w http.ResponseWriter, _ *http.Request) {
-	s.render(w, "server_import.html", s.importPageData(s.loadNetBoxSettings(), "", "", nil))
-}
-
-func (s *Server) handleServerImportPost(w http.ResponseWriter, r *http.Request) {
-	nb := s.loadNetBoxSettings()
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		s.render(w, "server_import.html", s.importPageData(nb, "", "invalid upload: "+err.Error(), nil))
-		return
-	}
-	file, _, err := r.FormFile("csv")
-	if err != nil {
-		s.render(w, "server_import.html", s.importPageData(nb, "", "choose a CSV file", nil))
-		return
-	}
-	defer file.Close()
-
-	rows, parseRes := parseServersCSV(file)
-	if parseRes.ParseErr != "" {
-		s.render(w, "server_import.html", s.importPageData(nb, "", parseRes.ParseErr, &parseRes))
-		return
-	}
-	applyRes := s.applyCSVRows(rows)
-	applyRes.RowErrs = append(parseRes.RowErrs, applyRes.RowErrs...)
-
-	bind := s.reconcileOOBDHCP()
-	flash := fmt.Sprintf("CSV import: %d created, %d updated, %d row error(s).",
-		applyRes.Created, applyRes.Updated, len(applyRes.RowErrs))
-	if bind.Error == "" {
-		flash += fmt.Sprintf(" DHCP bind: %d matched (%d updated).", bind.Bound, bind.Updated)
-	} else {
-		flash += " DHCP bind skipped: " + bind.Error
-	}
-
-	if applyRes.Created+applyRes.Updated == 0 && len(applyRes.RowErrs) > 0 {
-		s.render(w, "server_import.html", s.importPageData(nb, "", "no rows imported", &applyRes))
-		return
-	}
-	s.render(w, "server_import.html", s.importPageData(nb, flash, "", &applyRes))
-}
-
-func (s *Server) handleNetBoxImportSave(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	nb, err := s.parseNetBoxForm(r, true)
-	if err != nil {
-		s.render(w, "server_import.html", s.importPageData(s.loadNetBoxSettings(), "", err.Error(), nil))
-		return
-	}
-	if err := s.store.SaveNetBoxImportSettings(nb); err != nil {
-		s.render(w, "server_import.html", s.importPageData(nb, "", err.Error(), nil))
-		return
-	}
-	s.render(w, "server_import.html", s.importPageData(nb, "NetBox settings saved.", "", nil))
-}
-
-func (s *Server) handleNetBoxImportPost(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	nb, err := s.parseNetBoxForm(r, true)
-	if err != nil {
-		s.render(w, "server_import.html", s.importPageData(s.loadNetBoxSettings(), "", err.Error(), nil))
-		return
-	}
-	// Persist whatever was submitted so the next visit matches the import attempt.
-	_ = s.store.SaveNetBoxImportSettings(nb)
-
-	if strings.TrimSpace(nb.BaseURL) == "" || strings.TrimSpace(nb.Token) == "" {
-		s.render(w, "server_import.html", s.importPageData(nb, "", "NetBox URL and API token are required", nil))
-		return
-	}
-	if nb.DefaultBMCUsername == "" || nb.DefaultBMCPassword == "" {
-		s.render(w, "server_import.html", s.importPageData(nb, "", "default BMC username and password are required (NetBox has no BMC secrets)", nil))
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
-	defer cancel()
-
-	rows, fetchErrs, err := s.fetchNetBoxImportRows(ctx, nb)
-	if err != nil {
-		s.render(w, "server_import.html", s.importPageData(nb, "", err.Error(), nil))
-		return
-	}
-	applyRes := s.applyImportRows(rows, store.SourceNetBox, "imported from NetBox")
-	applyRes.RowErrs = append(fetchErrs, applyRes.RowErrs...)
-
-	bind := s.reconcileOOBDHCP()
-	flash := fmt.Sprintf("NetBox import: %d created, %d updated, %d row error(s).",
-		applyRes.Created, applyRes.Updated, len(applyRes.RowErrs))
-	if bind.Error == "" {
-		flash += fmt.Sprintf(" DHCP bind: %d matched (%d updated).", bind.Bound, bind.Updated)
-	} else {
-		flash += " DHCP bind skipped: " + bind.Error
-	}
-
-	if applyRes.Created+applyRes.Updated == 0 && len(applyRes.RowErrs) > 0 {
-		s.render(w, "server_import.html", s.importPageData(nb, "", "no devices imported", &applyRes))
-		return
-	}
-	if applyRes.Created+applyRes.Updated == 0 && len(rows) == 0 {
-		s.render(w, "server_import.html", s.importPageData(nb, "", "NetBox returned no devices for these filters", &applyRes))
-		return
-	}
-	s.render(w, "server_import.html", s.importPageData(nb, flash, "", &applyRes))
 }
 
 func (s *Server) parseNetBoxForm(r *http.Request, keepBlankPassword bool) (store.NetBoxImportSettings, error) {

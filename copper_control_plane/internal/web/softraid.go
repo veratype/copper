@@ -2,7 +2,6 @@ package web
 
 import (
 	"encoding/json"
-	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,62 +31,6 @@ func (s *Server) saveSoftRAID(serverID int64, top softraid.Topology) error {
 		return err
 	}
 	return s.store.SaveSnapshot(serverID, softraid.SnapshotKind, string(raw))
-}
-
-func (s *Server) handleSoftRAIDPage(w http.ResponseWriter, r *http.Request) {
-	ids, err := parseStorageIDs(r)
-	if err != nil || len(ids) == 0 {
-		// Main-menu /softraid with no selection: open all inventory servers.
-		servers, lerr := s.store.ListServers()
-		if lerr != nil {
-			http.Error(w, lerr.Error(), http.StatusInternalServerError)
-			return
-		}
-		ids = make([]int64, 0, len(servers))
-		for _, srv := range servers {
-			ids = append(ids, srv.ID)
-		}
-		if len(ids) == 0 {
-			http.Error(w, "no servers in inventory — add a server first", http.StatusBadRequest)
-			return
-		}
-	}
-	type srvMeta struct {
-		ID     int64    `json:"id"`
-		Name   string   `json:"name"`
-		DataIP string   `json:"data_ip"`
-		OK     bool     `json:"ok"`
-		Tool   string   `json:"tool"`
-		Labels []string `json:"labels,omitempty"`
-	}
-	metas := make([]srvMeta, 0, len(ids))
-	for _, id := range ids {
-		srv, err := s.store.GetServer(id)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		top, _ := s.loadSoftRAID(id)
-		ip := ""
-		if hip, _, e := s.dataIPForServer(srv); e == nil {
-			ip = hip
-		}
-		metas = append(metas, srvMeta{
-			ID: srv.ID, Name: srv.Name, DataIP: ip, Labels: srv.Labels,
-			OK: top.OK, Tool: top.Tool,
-		})
-	}
-	idsJSON, _ := json.Marshal(ids)
-	metaJSON, _ := json.Marshal(metas)
-	levelsJSON, _ := json.Marshal(softraid.SupportedLevels)
-	primary := metas[0]
-	s.render(w, "softraid.html", pageData{
-		Title:          "Soft RAID · " + primary.Name,
-		Authed:         true,
-		ServerIDs:      template.JS(idsJSON),
-		StorageMeta:    template.JS(metaJSON),
-		SoftRAIDLevels: template.JS(levelsJSON),
-	})
 }
 
 func (s *Server) handleAPISoftRAIDScan(w http.ResponseWriter, r *http.Request) {

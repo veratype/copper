@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
@@ -677,116 +676,6 @@ func (s *Server) handleAPIProvisionStart(w http.ResponseWriter, r *http.Request)
 		"ok": true, "jobs": startedJobs, "plan": plan, "image_url": imageURL, "target_disk": target,
 		"image_sha256": imageSHA, "reuse_image": body.ReuseImage,
 		"target_key": targetKey, "preflight": pf, "executors": executors, "nic_select": nicSelect,
-	})
-}
-
-func (s *Server) handleDeployPage(w http.ResponseWriter, r *http.Request) {
-	ids, err := parseStorageIDs(r)
-	if err != nil || len(ids) == 0 {
-		http.Error(w, "need server id(s)", http.StatusBadRequest)
-		return
-	}
-	type srvMeta struct {
-		ID               int64    `json:"id"`
-		Name             string   `json:"name"`
-		Fingerprint      string   `json:"fingerprint"`
-		BatchFingerprint string   `json:"batch_fingerprint,omitempty"`
-		Mode             string   `json:"mode"`
-		Family           string   `json:"family"`
-		OK               bool     `json:"ok"`
-		TargetHint       string   `json:"target_hint"`
-		DataIP           string   `json:"data_ip"`
-		Labels           []string `json:"labels,omitempty"`
-		// Inventory provisioned OS network — preferred over Deploy form when set.
-		ProvisionedHostname string `json:"provisioned_hostname,omitempty"`
-		ProvisionedIPCIDR   string `json:"provisioned_ip_cidr,omitempty"`
-		ProvisionedGW       string `json:"provisioned_gw,omitempty"`
-		ProvisionedDNS      string `json:"provisioned_dns,omitempty"`
-	}
-	metas := make([]srvMeta, 0, len(ids))
-	for _, id := range ids {
-		srv, err := s.store.GetServer(id)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		lay, _ := s.loadLayout(id)
-		hint := ""
-		for _, t := range lay.Targets {
-			if (t.Source == "array" || t.Source == "md") && strings.TrimSpace(t.Device) != "" {
-				hint = t.Device
-				break
-			}
-		}
-		if hint == "" {
-			for _, t := range lay.Targets {
-				if strings.TrimSpace(t.Device) != "" {
-					hint = t.Device
-					break
-				}
-			}
-		}
-		// Live Data DHCP only — never the persisted layout's DataIP.
-		ip := ""
-		if hip, _, e := s.dataIPForServer(srv); e == nil {
-			ip = hip
-		}
-		batchFP := lay.BatchFingerprint
-		if batchFP == "" {
-			batchFP = lay.Fingerprint
-		}
-		metas = append(metas, srvMeta{
-			ID: srv.ID, Name: srv.Name, Fingerprint: lay.Fingerprint,
-			BatchFingerprint: batchFP,
-			Mode: lay.Mode, Family: string(lay.Family), OK: lay.OK || lay.Fingerprint != "",
-			TargetHint: hint, DataIP: ip, Labels: srv.Labels,
-			ProvisionedHostname: srv.ProvisionedHostname,
-			ProvisionedIPCIDR:   srv.ProvisionedIPCIDR,
-			ProvisionedGW:       srv.ProvisionedGW,
-			ProvisionedDNS:      srv.ProvisionedDNS,
-		})
-	}
-	var mediaFiles []mediaFileRow
-	var mediaBase, mediaNote, mediaErr string
-	if s.dataMedia != nil {
-		cat, err := s.dataMedia.ListCatalog()
-		if err != nil {
-			mediaErr = err.Error()
-		} else {
-			mediaBase = cat.BaseURL
-			mediaNote = cat.Note
-			for _, f := range cat.Files {
-				u := ""
-				if mediaBase != "" {
-					u = strings.TrimRight(mediaBase, "/") + "/" + f.Path
-				}
-				mediaFiles = append(mediaFiles, mediaFileRow{
-					Path: f.Path, SizeHuman: formatByteSize(f.Size), URL: u,
-				})
-			}
-		}
-		if !s.dataMedia.Status().Running {
-			if mediaNote == "" {
-				mediaNote = "Data media server is not running — enable it under Settings"
-			}
-		}
-	} else {
-		mediaErr = "data media not wired"
-	}
-
-	idsJSON, _ := json.Marshal(ids)
-	metaJSON, _ := json.Marshal(metas)
-	primary := metas[0]
-	s.render(w, "deploy.html", pageData{
-		Title:        "Deploy OS · " + primary.Name,
-		Authed:       true,
-		ServerIDs:    template.JS(idsJSON),
-		StorageMeta:  template.JS(metaJSON),
-		MediaFiles:   mediaFiles,
-		MediaBaseURL: mediaBase,
-		MediaNote:    mediaNote,
-		MediaError:   mediaErr,
-		DataMedia:    s.storeDataMediaOrDefault(),
 	})
 }
 

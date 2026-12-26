@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b4f9c">
+  <title>copper control plane</title>
+  <link rel="stylesheet" href="/static/app.css?v=__STATIC_VERSION__">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" id="app-brand" href="/" data-copper-nav>copper</a>
+    <nav id="app-nav" hidden>
+      <a href="/" data-copper-nav data-nav="servers">Servers</a>
+      <a href="/servers/import" data-copper-nav data-nav="import">Import data</a>
+      <a href="/servers/new" data-copper-nav data-nav="server-new">Add server</a>
+      <a href="/softraid" data-copper-nav data-nav="softraid">Soft RAID</a>
+      <a href="/dhcp/oob" data-copper-nav data-nav="dhcp-oob">OOB DHCP</a>
+      <a href="/dhcp/data" data-copper-nav data-nav="dhcp-data">Data DHCP</a>
+      <a href="/jobs" data-copper-nav data-nav="jobs">Jobs</a>
+      <a href="/activity" data-copper-nav data-nav="activity">Activity</a>
+      <a href="/settings" data-copper-nav data-nav="settings">Settings</a>
+      <a href="/logout" id="nav-logout">Logout</a>
+    </nav>
+  </header>
+
+  <div id="server-busy-bar" class="server-busy-bar" hidden aria-live="polite"></div>
+  <div id="copper-session-note" class="copper-session-note" hidden aria-live="polite"></div>
+
+  <main id="app-main">
+    <div id="app-banners"></div>
+    <div id="app-view"><p class="muted">Loading…</p></div>
+  </main>
+
+  <aside id="jobs-dock" class="jobs-dock" hidden aria-live="polite">
+    <button type="button" class="jobs-dock-toggle" id="jobs-dock-toggle" title="Job queue">
+      <span class="jobs-dock-label">Jobs</span>
+      <span class="jobs-dock-count" id="jobs-dock-count" hidden>0</span>
+    </button>
+    <div class="jobs-dock-panel" id="jobs-dock-panel" hidden>
+      <div class="jobs-dock-head">
+        <strong>Job queue</strong>
+        <div class="jobs-dock-actions">
+          <a class="btn ghost" href="/jobs" data-copper-nav>Open</a>
+          <button type="button" class="btn ghost" id="jobs-dock-minimize">Hide</button>
+        </div>
+      </div>
+      <p class="muted jobs-dock-status" id="jobs-dock-status">idle</p>
+      <div class="jobs-dock-list" id="jobs-dock-list"></div>
+    </div>
+  </aside>
+
+  <aside id="float-log" class="float-log" hidden>
+    <div class="float-log-head" id="float-log-drag" title="Drag to move">
+      <strong id="float-log-title">Batch / activity</strong>
+      <div class="float-log-actions">
+        <button type="button" class="btn ghost" id="float-log-clear">Clear</button>
+        <button type="button" class="btn ghost" id="float-log-toggle">Minimize</button>
+        <button type="button" class="btn ghost" id="float-log-close" title="Hide panel">×</button>
+      </div>
+    </div>
+    <div id="float-log-body" class="float-log-body" aria-live="polite">
+      <div class="float-log-status log-line" id="float-log-status">idle</div>
+    </div>
+  </aside>
+
+  <dialog id="copper-confirm" class="copper-confirm">
+    <h3 id="cc-title"></h3>
+    <p id="cc-body"></p>
+    <div class="cmdprev" id="cc-cmd" hidden></div>
+    <div class="btnrow">
+      <button class="btn ghost" id="cc-no" type="button">Cancel</button>
+      <button class="btn danger" id="cc-yes" type="button">Confirm</button>
+    </div>
+  </dialog>
+
+  <div id="busy-overlay" class="busy-overlay" hidden aria-live="polite" aria-busy="true">
+    <div class="busy-card">
+      <svg class="busy-spinner" viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">
+        <circle class="busy-track" cx="24" cy="24" r="20" fill="none" stroke-width="4"/>
+        <circle class="busy-arc" cx="24" cy="24" r="20" fill="none" stroke-width="4"
+                stroke-linecap="round" stroke-dasharray="80 126"/>
+      </svg>
+      <p class="busy-label">Working…</p>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=__STATIC_VERSION__" defer></script>
+</body>
+</html>

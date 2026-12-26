@@ -127,7 +127,7 @@ func run() error {
 	}
 	jobReg := jobs.New(st, localAct)
 
-	ui, err := web.New(cfg, st, ag, localDHCP, localAct, dataMedia, jobReg, web.TemplatesFS, staticRoot)
+	ui, err := web.New(cfg, st, ag, localDHCP, localAct, dataMedia, jobReg, staticRoot)
 	if err != nil {
 		return err
 	}

@@ -1,8 +1,7 @@
 package web
 
 import (
-	"bytes"
-	"html/template"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,31 +11,31 @@ import (
 	"copper_control_plane/internal/store"
 )
 
-func TestServerImportTemplateParses(t *testing.T) {
-	pages := map[string]*template.Template{}
-	for _, name := range []string{"server_import.html"} {
-		tplt, err := template.New("").Funcs(templateFuncs).ParseFS(TemplatesFS, "templates/layout.html", "templates/partials/*.html", "templates/"+name)
-		if err != nil {
-			t.Fatalf("parse %s: %v", name, err)
-		}
-		pages[name] = tplt
-	}
-	var buf bytes.Buffer
-	data := pageData{
-		Title:         "Import data",
-		Authed:        true,
-		CSVSample:     csvSample,
-		NetBox:        store.DefaultNetBoxImportSettings(),
-		NetBoxSources: netBoxSourceOptions,
-	}
-	if err := pages["server_import.html"].ExecuteTemplate(&buf, "layout", data); err != nil {
+func TestAPIImportGetReturnsSampleAndSources(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir + "/t.db")
+	if err != nil {
 		t.Fatal(err)
 	}
-	out := buf.String()
-	for _, want := range []string{"Import data", "Import from CSV", "Import from NetBox", "Default BMC credentials", "map_prov_ip_primary"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("rendered HTML missing %q", want)
-		}
+	defer st.Close()
+	s := &Server{store: st}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/import", nil)
+	s.handleAPIImportGet(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		OK            bool              `json:"ok"`
+		CSVSample     string            `json:"csv_sample"`
+		NetBoxSources []json.RawMessage `json:"netbox_sources"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.OK || !strings.Contains(body.CSVSample, "chassis_id") || len(body.NetBoxSources) < 5 {
+		t.Fatalf("unexpected import payload: %+v", body)
 	}
 }
 

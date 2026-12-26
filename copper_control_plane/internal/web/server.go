@@ -1,13 +1,11 @@
 package web
 
 import (
-	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"html/template"
 	"io/fs"
 	"net"
 	"net/http"
@@ -36,9 +34,9 @@ type Server struct {
 	localAct  *activity.Buffer     // local (data DHCP) activity ring
 	dataMedia *datamedia.Manager   // data-plane cloud-image / ISO HTTP server
 	jobs      *jobs.Registry
-	pages     map[string]*template.Template
 	staticFS  fs.FS
-	staticVer string // short hash of app.js for cache-busting ?v=
+	staticVer string // short hash of static assets for cache-busting ?v=
+	indexHTML []byte // pre-rendered single-page application shell
 	watch     agentWatchState
 
 	// claimTakenMu guards claimTakenByIP: serverID → lease IP that already
@@ -108,14 +106,9 @@ type pageData struct {
 	DataMedia    store.DataMedia
 	Session      store.SessionSettings
 
-	// Storage console (live-OS RAID) / Deploy
-	ServerIDs   template.JS      // JSON array of server ids
-	StorageMeta template.JS      // JSON array of {id,name,family,...}
-	RaidFamily  map[int64]string // servers page: last detect family per id
-	DataIPs     map[int64]string // servers page: live Data DHCP lease IP per id
-	DataIP      string           // server detail: this server's data-plane lease IP
-	// SoftRAIDLevels is JSON array of mdadm levels for softraid.html.
-	SoftRAIDLevels template.JS
+	RaidFamily map[int64]string // servers page: last detect family per id
+	DataIPs    map[int64]string // servers page: live Data DHCP lease IP per id
+	DataIP     string           // server detail: this server's data-plane lease IP
 
 	// Next is a same-origin return path for the login form (?next=/storage…).
 	Next string
@@ -177,25 +170,7 @@ type leaseRow struct {
 	NIC        string `json:"nic,omitempty"`
 }
 
-var templateFuncs = template.FuncMap{
-	"add": func(a, b int) int { return a + b },
-	"nbPrimary": func(srcs []store.NetBoxFieldSource) store.NetBoxFieldSource {
-		return store.PrimarySource(srcs)
-	},
-	"nbFallback": func(srcs []store.NetBoxFieldSource) store.NetBoxFieldSource {
-		return store.FallbackSource(srcs)
-	},
-}
-
-func New(cfg *config.Config, st *store.Store, ag *agent.Client, localDHCP *copper_dhcp.Manager, localAct *activity.Buffer, dataMedia *datamedia.Manager, jobReg *jobs.Registry, templatesFS, staticFS fs.FS) (*Server, error) {
-	pages := map[string]*template.Template{}
-	for _, name := range []string{"login.html", "servers.html", "server_form.html", "server_detail.html", "server_import.html", "dhcp.html", "dhcp_data.html", "activity.html", "jobs.html", "settings.html", "storage.html", "softraid.html", "deploy.html"} {
-		t, err := template.New("").Funcs(templateFuncs).ParseFS(templatesFS, "templates/layout.html", "templates/partials/*.html", "templates/"+name)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", name, err)
-		}
-		pages[name] = t
-	}
+func New(cfg *config.Config, st *store.Store, ag *agent.Client, localDHCP *copper_dhcp.Manager, localAct *activity.Buffer, dataMedia *datamedia.Manager, jobReg *jobs.Registry, staticFS fs.FS) (*Server, error) {
 	if localAct == nil {
 		localAct = activity.New(0)
 	}
@@ -205,10 +180,16 @@ func New(cfg *config.Config, st *store.Store, ag *agent.Client, localDHCP *coppe
 	if jobReg == nil {
 		jobReg = jobs.New(st, localAct)
 	}
+	ver := staticAssetVersion(staticFS)
+	rawIndex, err := fs.ReadFile(staticFS, "index.html")
+	if err != nil {
+		return nil, fmt.Errorf("read static index.html: %w", err)
+	}
+	renderedIndex := []byte(strings.ReplaceAll(string(rawIndex), "__STATIC_VERSION__", ver))
 	s := &Server{
 		cfg: cfg, store: st, agent: ag, localDHCP: localDHCP, localAct: localAct,
-		dataMedia: dataMedia, jobs: jobReg, pages: pages, staticFS: staticFS,
-		staticVer: staticAssetVersion(staticFS),
+		dataMedia: dataMedia, jobs: jobReg, staticFS: staticFS,
+		staticVer: ver, indexHTML: renderedIndex,
 	}
 	s.registerJobHandlers()
 	return s, nil
@@ -239,73 +220,74 @@ func staticAssetVersion(staticFS fs.FS) string {
 	return fmt.Sprintf("%x", sum[:8])
 }
 
+func (s *Server) handleSPA(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(s.indexHTML)
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(s.staticFS))))
 
-	mux.HandleFunc("GET /login", s.handleLoginGet)
-	mux.HandleFunc("POST /login", s.handleLoginPost)
+	// Direct browser logout fallback
 	mux.HandleFunc("GET /logout", s.handleLogout)
+
+	// Single-page application views (all backed by index.html + central JS store).
+	for _, route := range []string{
+		"GET /{$}",
+		"GET /login",
+		"GET /servers",
+		"GET /servers/new",
+		"GET /servers/import",
+		"GET /servers/{id}",
+		"GET /servers/{id}/edit",
+		"GET /servers/{id}/storage",
+		"GET /storage",
+		"GET /servers/{id}/softraid",
+		"GET /softraid",
+		"GET /servers/{id}/deploy",
+		"GET /deploy",
+		"GET /dhcp",
+		"GET /dhcp/oob",
+		"GET /dhcp/data",
+		"GET /activity",
+		"GET /jobs",
+		"GET /settings",
+	} {
+		mux.HandleFunc(route, s.handleSPA)
+	}
+
+	// Auth / session JSON API (unauthed-safe)
+	mux.HandleFunc("GET /api/session", s.handleAPISession)
+	mux.HandleFunc("POST /api/login", s.handleAPILogin)
+	mux.HandleFunc("POST /api/logout", s.handleAPILogout)
 
 	// Poll-mode agent endpoints (no session cookie — copper_bmc dials these).
 	mux.HandleFunc("POST /api/agent/poll/heartbeat", s.handleAgentPollHeartbeat)
 	mux.HandleFunc("POST /api/agent/poll/commands/next", s.handleAgentPollNext)
 	mux.HandleFunc("POST /api/agent/poll/commands/{id}/result", s.handleAgentPollResult)
 
-	mux.Handle("GET /{$}", s.auth(s.handleIndex))
-	mux.Handle("GET /servers", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-	}))
-	mux.Handle("GET /servers/new", s.auth(s.handleServerNewGet))
-	mux.Handle("POST /servers/new", s.auth(s.handleServerNewPost))
-	mux.Handle("GET /servers/import", s.auth(s.handleServerImportGet))
-	mux.Handle("POST /servers/import", s.auth(s.handleServerImportPost))
-	mux.Handle("POST /servers/import/netbox/save", s.auth(s.handleNetBoxImportSave))
-	mux.Handle("POST /servers/import/netbox", s.auth(s.handleNetBoxImportPost))
-	mux.Handle("POST /servers/sync-dhcp", s.auth(s.handleServersSyncDHCP))
-	mux.Handle("GET /servers/{id}", s.auth(s.handleServerDetail))
-	mux.Handle("GET /servers/{id}/edit", s.auth(s.handleServerEditGet))
-	mux.Handle("POST /servers/{id}/edit", s.auth(s.handleServerEditPost))
-	mux.Handle("POST /servers/{id}/delete", s.auth(s.handleServerDelete))
-
-	mux.Handle("POST /servers/{id}/actions/probe", s.auth(s.handleActionProbe))
-	mux.Handle("POST /servers/{id}/actions/inventory", s.auth(s.handleActionInventory))
-	mux.Handle("POST /servers/{id}/actions/boot", s.auth(s.handleActionBoot))
-	mux.Handle("POST /servers/{id}/actions/virtual-media", s.auth(s.handleActionVirtualMedia))
-	mux.Handle("POST /servers/{id}/actions/reset", s.auth(s.handleActionReset))
-	mux.Handle("POST /servers/{id}/actions/mount", s.auth(s.handleActionMount))
-	mux.Handle("POST /servers/{id}/actions/convert-uefi", s.auth(s.handleActionConvertUEFI))
-	mux.Handle("POST /servers/{id}/actions/lookup-mac", s.auth(s.handleLookupMAC))
-	mux.Handle("POST /servers/{id}/actions/lookup-chassis", s.auth(s.handleLookupChassis))
-	mux.Handle("POST /servers/{id}/mac", s.auth(s.handleSaveMAC))
-	// Same payload as Inventory action; Content-Disposition for browser download + curl -OJ.
+	// Direct file export (browser download + curl -OJ).
 	mux.Handle("GET /servers/{id}/export/inventory.json", s.auth(s.handleExportInventory))
 
-	// OOB / BMC-plane DHCP (policy pushed to copper_bmc).
-	mux.Handle("GET /dhcp", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/dhcp/oob", http.StatusSeeOther)
-	}))
-	mux.Handle("GET /dhcp/oob", s.auth(s.handleDHCPGet))
-	mux.Handle("POST /dhcp/oob", s.auth(s.handleDHCPSave))
-	mux.Handle("POST /dhcp/oob/push", s.auth(s.handleDHCPPush))
-	mux.Handle("POST /dhcp/oob/sync", s.auth(s.handleDHCPSync))
-	mux.Handle("POST /dhcp", s.auth(s.handleDHCPSave))             // legacy form action
-	mux.Handle("POST /dhcp/push", s.auth(s.handleDHCPPush))        // legacy
+	// Servers CRUD + sync + detail actions JSON API
+	mux.Handle("GET /api/servers", s.auth(s.handleAPIServersList))
+	mux.Handle("POST /api/servers", s.auth(s.handleAPIServerCreate))
+	mux.Handle("POST /api/servers/sync-dhcp", s.auth(s.handleAPIServersSyncDHCP))
+	mux.Handle("GET /api/servers/busy", s.auth(s.handleAPIServersBusy))
+	mux.Handle("POST /api/servers/labels", s.auth(s.handleAPIBatchLabels))
+	mux.Handle("GET /api/servers/inventory.zip", s.auth(s.handleAPIInventoryZIP))
+	mux.Handle("GET /api/servers/{id}", s.auth(s.handleAPIServerGet))
+	mux.Handle("PUT /api/servers/{id}", s.auth(s.handleAPIServerUpdate))
+	mux.Handle("DELETE /api/servers/{id}", s.auth(s.handleAPIDelete))
+	mux.Handle("POST /api/servers/{id}/delete", s.auth(s.handleAPIDelete))
+	mux.Handle("POST /api/servers/{id}/mac", s.auth(s.handleAPIServerSaveMAC))
+	mux.Handle("POST /api/servers/{id}/actions/lookup-mac", s.auth(s.handleAPIServerLookupMAC))
+	mux.Handle("POST /api/servers/{id}/actions/lookup-chassis", s.auth(s.handleAPIServerLookupChassis))
+	mux.Handle("POST /api/servers/{id}/actions/sync/{kind}", s.auth(s.handleAPIServerSyncAction))
 
-	// Data-plane DHCP (runs locally in copper_control_plane; PXE next-server / boot-file).
-	mux.Handle("GET /dhcp/data", s.auth(s.handleDataDHCPGet))
-	mux.Handle("POST /dhcp/data", s.auth(s.handleDataDHCPSave))
-	mux.Handle("POST /dhcp/data/apply", s.auth(s.handleDataDHCPApply))
-
-	mux.Handle("GET /activity", s.auth(s.handleActivityPage))
-	mux.Handle("GET /jobs", s.auth(s.handleJobsPage))
-	mux.Handle("GET /api/agent/activity", s.auth(s.handleActivityAPI))
-	mux.Handle("GET /api/local/activity", s.auth(s.handleLocalActivityAPI))
-	mux.Handle("GET /api/local/dhcp/leases", s.auth(s.handleLocalDHCPLeasesAPI))
-	mux.Handle("POST /api/dhcp/data/claim-nics", s.auth(s.handleAPIClaimNICs))
-	mux.Handle("POST /api/dhcp/data/assign-lease", s.auth(s.handleAPIAssignLease))
-	mux.Handle("POST /api/dhcp/data/unassign-lease", s.auth(s.handleAPIUnassignLease))
-
+	// Job-enqueuing Redfish + RAID APIs
 	mux.Handle("GET /api/media/files", s.auth(s.handleAPIMediaFiles))
 	mux.Handle("POST /api/servers/{id}/actions/inventory", s.auth(s.handleAPIInventory))
 	mux.Handle("POST /api/servers/{id}/actions/reset", s.auth(s.handleAPIReset))
@@ -313,27 +295,27 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/servers/{id}/actions/convert-uefi", s.auth(s.handleAPIConvertUEFI))
 	mux.Handle("POST /api/servers/{id}/actions/probe", s.auth(s.handleAPIProbe))
 	mux.Handle("POST /api/servers/{id}/actions/detect-raid", s.auth(s.handleAPIDetectRAID))
+
+	// Storage / SoftRAID / Deploy APIs (+ SPA bootstrap meta)
+	mux.Handle("GET /api/storage/meta", s.auth(s.handleAPIStorageMeta))
+	mux.Handle("GET /api/servers/{id}/storage/meta", s.auth(s.handleAPIStorageMeta))
 	mux.Handle("GET /api/servers/{id}/storage/config", s.auth(s.handleAPIStorageConfig))
 	mux.Handle("POST /api/servers/{id}/storage/exec", s.auth(s.handleAPIStorageExec))
 	mux.Handle("POST /api/storage/exec", s.auth(s.handleAPIStorageExecBatch))
 	mux.Handle("GET /api/servers/{id}/host/partitions", s.auth(s.handleAPIHostPartitions))
 	mux.Handle("POST /api/servers/{id}/storage/wipe-partitions", s.auth(s.handleAPIStorageWipePartitions))
 	mux.Handle("POST /api/storage/wipe-partitions", s.auth(s.handleAPIStorageWipePartitionsBatch))
-	mux.Handle("GET /servers/{id}/storage", s.auth(s.handleStoragePage))
-	mux.Handle("GET /storage", s.auth(s.handleStoragePage))
-	mux.Handle("GET /servers/{id}/softraid", s.auth(s.handleSoftRAIDPage))
-	mux.Handle("GET /softraid", s.auth(s.handleSoftRAIDPage))
+
+	mux.Handle("GET /api/softraid/meta", s.auth(s.handleAPISoftRAIDMeta))
+	mux.Handle("GET /api/servers/{id}/softraid/meta", s.auth(s.handleAPISoftRAIDMeta))
 	mux.Handle("GET /api/servers/{id}/softraid", s.auth(s.handleAPISoftRAIDGet))
 	mux.Handle("POST /api/servers/{id}/softraid/scan", s.auth(s.handleAPISoftRAIDScan))
 	mux.Handle("POST /api/servers/{id}/softraid/exec", s.auth(s.handleAPISoftRAIDExec))
 	mux.Handle("POST /api/softraid/scan", s.auth(s.handleAPISoftRAIDScanBatch))
 	mux.Handle("POST /api/softraid/exec", s.auth(s.handleAPISoftRAIDExecBatch))
-	mux.Handle("GET /servers/{id}/deploy", s.auth(s.handleDeployPage))
-	mux.Handle("GET /deploy", s.auth(s.handleDeployPage))
-	mux.Handle("DELETE /api/servers/{id}", s.auth(s.handleAPIDelete))
-	mux.Handle("POST /api/servers/{id}/delete", s.auth(s.handleAPIDelete)) // same as DELETE for simpler fetch
-	mux.Handle("GET /api/servers/inventory.zip", s.auth(s.handleAPIInventoryZIP))
 
+	mux.Handle("GET /api/deploy/meta", s.auth(s.handleAPIDeployMeta))
+	mux.Handle("GET /api/servers/{id}/deploy/meta", s.auth(s.handleAPIDeployMeta))
 	mux.Handle("GET /api/data-media/files", s.auth(s.handleAPIDataMediaFiles))
 	mux.Handle("GET /api/servers/{id}/layout", s.auth(s.handleAPILayoutGet))
 	mux.Handle("POST /api/servers/{id}/layout/pin-direct", s.auth(s.handleAPILayoutPinDirect))
@@ -342,14 +324,36 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/servers/{id}/provision", s.auth(s.handleAPIProvisionStart))
 	mux.Handle("POST /api/provision", s.auth(s.handleAPIProvisionStart))
 	mux.Handle("GET /api/provision/jobs/{job_id}", s.auth(s.handleAPIProvisionJob))
+
+	// Jobs & Activity APIs
 	mux.Handle("GET /api/jobs/{job_id}", s.auth(s.handleAPIJobGet))
 	mux.Handle("GET /api/jobs", s.auth(s.handleAPIJobsList))
-	mux.Handle("GET /api/servers/busy", s.auth(s.handleAPIServersBusy))
-	mux.Handle("POST /api/servers/labels", s.auth(s.handleAPIBatchLabels))
+	mux.Handle("GET /api/agent/activity", s.auth(s.handleActivityAPI))
+	mux.Handle("GET /api/local/activity", s.auth(s.handleLocalActivityAPI))
 
-	mux.Handle("GET /settings", s.auth(s.handleSettingsGet))
-	mux.Handle("POST /settings", s.auth(s.handleSettingsPost))
-	mux.Handle("POST /settings/purge", s.auth(s.handleSettingsPurgePost))
+	// Import (CSV + NetBox) APIs
+	mux.Handle("GET /api/import", s.auth(s.handleAPIImportGet))
+	mux.Handle("POST /api/import/csv", s.auth(s.handleAPIImportCSV))
+	mux.Handle("POST /api/import/netbox/save", s.auth(s.handleAPINetBoxSave))
+	mux.Handle("POST /api/import/netbox", s.auth(s.handleAPINetBoxImport))
+
+	// OOB & Data DHCP APIs
+	mux.Handle("GET /api/dhcp/oob", s.auth(s.handleAPIDHCPOOBGet))
+	mux.Handle("PUT /api/dhcp/oob", s.auth(s.handleAPIDHCPOOBSave))
+	mux.Handle("POST /api/dhcp/oob/push", s.auth(s.handleAPIDHCPOOBPush))
+	mux.Handle("POST /api/dhcp/oob/sync", s.auth(s.handleAPIDHCPOOBSync))
+	mux.Handle("GET /api/dhcp/data", s.auth(s.handleAPIDHCPDataGet))
+	mux.Handle("PUT /api/dhcp/data", s.auth(s.handleAPIDHCPDataSave))
+	mux.Handle("POST /api/dhcp/data/apply", s.auth(s.handleAPIDHCPDataApply))
+	mux.Handle("GET /api/local/dhcp/leases", s.auth(s.handleLocalDHCPLeasesAPI))
+	mux.Handle("POST /api/dhcp/data/claim-nics", s.auth(s.handleAPIClaimNICs))
+	mux.Handle("POST /api/dhcp/data/assign-lease", s.auth(s.handleAPIAssignLease))
+	mux.Handle("POST /api/dhcp/data/unassign-lease", s.auth(s.handleAPIUnassignLease))
+
+	// Settings & Purge APIs
+	mux.Handle("GET /api/settings", s.auth(s.handleAPISettingsGet))
+	mux.Handle("PUT /api/settings", s.auth(s.handleAPISettingsSave))
+	mux.Handle("POST /api/settings/purge", s.auth(s.handleAPISettingsPurge))
 	mux.Handle("GET /api/settings/batch", s.auth(s.handleAPIBatchSettings))
 
 	return mux
@@ -380,103 +384,9 @@ func (s *Server) auth(next http.HandlerFunc) http.Handler {
 	})
 }
 
-func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
-	if s.isAuthed(r) {
-		http.Redirect(w, r, safeNextPath(r.URL.Query().Get("next")), http.StatusSeeOther)
-		return
-	}
-	s.render(w, "login.html", pageData{
-		Title: "Login",
-		Next:  safeNextPath(r.URL.Query().Get("next")),
-	})
-}
-
-func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	next := safeNextPath(r.FormValue("next"))
-	if r.FormValue("password") != s.cfg.MasterPassword {
-		s.render(w, "login.html", pageData{Title: "Login", Error: "Invalid master password", Next: next})
-		return
-	}
-	s.issueSessionCookie(w)
-	http.Redirect(w, r, next, http.StatusSeeOther)
-}
-
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: "copper_session", Value: "", Path: "/", MaxAge: -1})
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
-}
-
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	// Best-effort: fulfill declared CSV rows from live OOB DHCP leases.
-	_ = s.reconcileOOBDHCP()
-
-	servers, err := s.store.ListServers()
-	if err != nil {
-		s.render(w, "servers.html", pageData{Title: "Servers", Authed: true, Error: err.Error(), AgentURL: s.cfg.AgentBaseURL()})
-		return
-	}
-	raidFamily := map[int64]string{}
-	backfilled := false
-	for i := range servers {
-		before := servers[i].ChassisID
-		s.backfillChassisIDFromInventory(&servers[i])
-		if servers[i].ChassisID != before && servers[i].ChassisID != "" {
-			backfilled = true
-		}
-		if d, err := s.loadDetect(servers[i].ID); err == nil && d.Family != "" {
-			raidFamily[servers[i].ID] = string(d.Family)
-		}
-	}
-	if backfilled {
-		if refreshed, err := s.store.ListServers(); err == nil {
-			servers = refreshed
-		}
-	}
-	filter := parseServerListFilter(r.URL.Query())
-	filtered := applyServerListFilter(servers, filter)
-	allLabels, _ := s.store.ListLabels()
-	labelSet := map[string]bool{}
-	for _, name := range allLabels {
-		for _, fl := range filter.Labels {
-			if strings.EqualFold(name, fl) {
-				labelSet[name] = true
-				break
-			}
-		}
-	}
-	data := pageData{
-		Title:          "Servers",
-		Authed:         true,
-		AgentURL:       s.cfg.AgentBaseURL(),
-		Servers:        filtered,
-		RaidFamily:     raidFamily,
-		DataIPs:        s.dataIPsByServerID(),
-		AllLabels:      allLabels,
-		FilterLabels:   filter.Labels,
-		FilterLabelSet: labelSet,
-		FilterStatus:   filter.Status,
-		FilterQ:        filter.Q,
-		FilterHW:       filter.Hardware,
-		FilterActive:   filter.Active(),
-	}
-	if flash := r.URL.Query().Get("flash"); flash != "" {
-		data.Flash = flash
-	}
-	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
-		data.Error = errMsg
-	}
-	s.render(w, "servers.html", data)
-}
-
-func (s *Server) handleServersSyncDHCP(w http.ResponseWriter, r *http.Request) {
-	res := s.reconcileOOBDHCP()
-	if res.Error != "" {
-		http.Redirect(w, r, "/?error="+urlQuery(res.Error), http.StatusSeeOther)
-		return
-	}
-	msg := formatSyncFlash(res)
-	http.Redirect(w, r, "/?flash="+urlQuery(msg), http.StatusSeeOther)
 }
 
 const csvSample = `chassis_id,bmc_ip,mac_address,username,password,provisioned_hostname,provisioned_ip_cidr,provisioned_gw,provisioned_dns,labels
@@ -484,220 +394,6 @@ rack1-node3,,,admin,secret,node-03,10.0.0.13/24,10.0.0.1,"1.1.1.1, 8.8.8.8","pro
 ,192.168.10.50,,root,changeme,,,,,gpu
 ,,aa:bb:cc:dd:ee:01,ilo,password,,,,,
 `
-
-func (s *Server) handleServerNewGet(w http.ResponseWriter, _ *http.Request) {
-	allLabels, _ := s.store.ListLabels()
-	s.render(w, "server_form.html", pageData{Title: "Add server", Authed: true, AllLabels: allLabels})
-}
-
-func (s *Server) handleServerNewPost(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	srv := store.Server{
-		Name:      strings.TrimSpace(r.FormValue("name")),
-		Endpoint:  strings.TrimSpace(r.FormValue("endpoint")),
-		Username:  strings.TrimSpace(r.FormValue("username")),
-		Password:  r.FormValue("password"),
-		Insecure:  r.FormValue("insecure") == "1",
-		ChassisID: strings.TrimSpace(r.FormValue("chassis_id")),
-		Notes:     strings.TrimSpace(r.FormValue("notes")),
-		Source:    store.SourceManual,
-		Status:    store.StatusDeclared, // Probe (or OOB DHCP bind) required before ops
-	}
-	allLabels, _ := s.store.ListLabels()
-	formData := func(errMsg string) pageData {
-		return pageData{Title: "Add server", Authed: true, Error: errMsg, Server: &srv, AllLabels: allLabels}
-	}
-	labels, err := parseLabelsForm(r)
-	if err != nil {
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	srv.Labels = labels
-	mac, err := normalizeMACInput(r.FormValue("mac"))
-	if err != nil {
-		srv.MAC = strings.TrimSpace(r.FormValue("mac"))
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	srv.MAC = mac
-	prov, err := parseProvisionedForm(
-		r.FormValue("provisioned_hostname"),
-		r.FormValue("provisioned_ip_cidr"),
-		r.FormValue("provisioned_gw"),
-		r.FormValue("provisioned_dns"),
-	)
-	srv.ProvisionedHostname = prov.Hostname
-	srv.ProvisionedIPCIDR = prov.IPCIDR
-	srv.ProvisionedGW = prov.GW
-	srv.ProvisionedDNS = prov.DNS
-	if err != nil {
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	if srv.Name == "" || srv.Username == "" || srv.Password == "" {
-		s.render(w, "server_form.html", formData("Name, username and password are required"))
-		return
-	}
-	if !declaredIdentityPresent(srv.ChassisID, srv.Endpoint, srv.MAC) {
-		s.render(w, "server_form.html", formData(errDeclaredIdentity))
-		return
-	}
-	id, err := s.store.CreateServer(srv)
-	if err != nil {
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	if err := s.store.SetServerLabels(id, labels); err != nil {
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	http.Redirect(w, r, fmt.Sprintf("/servers/%d", id), http.StatusSeeOther)
-}
-
-func (s *Server) handleServerDetail(w http.ResponseWriter, r *http.Request) {
-	srv, err := s.serverFromPath(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	s.backfillChassisIDFromInventory(srv)
-	data := pageData{Title: srv.Name, Authed: true, Server: srv}
-	if flash := r.URL.Query().Get("flash"); flash != "" {
-		data.Flash = flash
-	}
-	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
-		data.Error = errMsg
-	}
-	if ip, _, err := s.dataIPForServer(srv); err == nil {
-		data.DataIP = ip
-	}
-	if snap, err := s.store.GetSnapshot(srv.ID, "inventory"); err == nil && snap != nil {
-		data.Result = snap.Payload
-		data.ResultKind = "inventory"
-		data.ResultFetchedAt = snap.FetchedAt.Local().Format("2006-01-02 15:04:05 MST")
-	}
-	s.render(w, "server_detail.html", s.withMediaCatalog(data))
-}
-
-func (s *Server) handleSaveMAC(w http.ResponseWriter, r *http.Request) {
-	srv, err := s.serverFromPath(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	_ = r.ParseForm()
-	mac, err := normalizeMACInput(r.FormValue("mac"))
-	if err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/servers/%d?error=%s", srv.ID, urlQuery(err.Error())), http.StatusSeeOther)
-		return
-	}
-	srv.MAC = mac
-	if err := s.store.UpdateServer(*srv); err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/servers/%d?error=%s", srv.ID, urlQuery(err.Error())), http.StatusSeeOther)
-		return
-	}
-	msg := "iLO MAC cleared"
-	if mac != "" {
-		msg = "iLO MAC saved: " + mac
-	}
-	http.Redirect(w, r, fmt.Sprintf("/servers/%d?flash=%s", srv.ID, urlQuery(msg)), http.StatusSeeOther)
-}
-
-func (s *Server) handleServerEditGet(w http.ResponseWriter, r *http.Request) {
-	srv, err := s.serverFromPath(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	s.backfillChassisIDFromInventory(srv)
-	allLabels, _ := s.store.ListLabels()
-	data := pageData{Title: "Edit server", Authed: true, Editing: true, Server: srv, AllLabels: allLabels}
-	if flash := r.URL.Query().Get("flash"); flash != "" {
-		data.Flash = flash
-	}
-	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
-		data.Error = errMsg
-	}
-	s.render(w, "server_form.html", data)
-}
-
-func (s *Server) handleLookupMAC(w http.ResponseWriter, r *http.Request) {
-	srv, err := s.serverFromPath(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	dest := fmt.Sprintf("/servers/%d", srv.ID)
-	ip, err := hostFromEndpoint(srv.Endpoint)
-	if err != nil {
-		http.Redirect(w, r, dest+"?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	mac, err := s.agent.LookupARP(ip)
-	if err != nil {
-		http.Redirect(w, r, dest+"?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	mac, err = normalizeMACInput(mac)
-	if err != nil {
-		http.Redirect(w, r, dest+"?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	srv.MAC = mac
-	if err := s.store.UpdateServer(*srv); err != nil {
-		http.Redirect(w, r, dest+"?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, dest+"?flash="+urlQuery("iLO MAC set to "+mac+" (from "+ip+")"), http.StatusSeeOther)
-}
-
-func (s *Server) handleLookupChassis(w http.ResponseWriter, r *http.Request) {
-	srv, err := s.serverFromPath(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	dest := fmt.Sprintf("/servers/%d", srv.ID)
-
-	mac := strings.TrimSpace(srv.MAC)
-	ip := ""
-	if host, err := hostFromEndpoint(srv.Endpoint); err == nil {
-		ip = host
-	}
-	if mac == "" && ip == "" && strings.TrimSpace(srv.ChassisID) == "" {
-		http.Redirect(w, r, dest+"?error="+urlQuery("need MAC, endpoint IP, or existing chassis id for LLDP lookup"), http.StatusSeeOther)
-		return
-	}
-
-	n, err := s.agent.LookupLLDP(mac, ip, srv.ChassisID)
-	if err != nil && mac == "" && ip != "" {
-		// Fall back: ARP the IP, then LLDP by MAC.
-		if resolved, aerr := s.agent.LookupARP(ip); aerr == nil {
-			if hw, nerr := normalizeMACInput(resolved); nerr == nil && hw != "" {
-				mac = hw
-				n, err = s.agent.LookupLLDP(mac, "", "")
-			}
-		}
-	}
-	if err != nil {
-		http.Redirect(w, r, dest+"?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-
-	changed, err := s.store.EnrichFromLLDP(srv, n.ChassisID, n.SrcMAC, n.MgmtAddrs)
-	if err != nil {
-		http.Redirect(w, r, dest+"?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	msg := "LLDP: no fields to update (already set)"
-	if changed {
-		msg = "LLDP chassis set to " + n.ChassisID
-		if n.SrcMAC != "" {
-			msg += " (src MAC " + n.SrcMAC + ")"
-		}
-	}
-	http.Redirect(w, r, dest+"?flash="+urlQuery(msg), http.StatusSeeOther)
-}
 
 func hostFromEndpoint(endpoint string) (string, error) {
 	endpoint = strings.TrimSpace(endpoint)
@@ -731,72 +427,6 @@ func hostFromEndpoint(endpoint string) (string, error) {
 	return host, nil
 }
 
-func (s *Server) handleServerEditPost(w http.ResponseWriter, r *http.Request) {
-	srv, err := s.serverFromPath(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	_ = r.ParseForm()
-	allLabels, _ := s.store.ListLabels()
-	formData := func(errMsg string) pageData {
-		return pageData{Title: "Edit server", Authed: true, Editing: true, Server: srv, Error: errMsg, AllLabels: allLabels}
-	}
-	srv.Name = strings.TrimSpace(r.FormValue("name"))
-	srv.Endpoint = strings.TrimSpace(r.FormValue("endpoint"))
-	srv.Username = strings.TrimSpace(r.FormValue("username"))
-	if pw := r.FormValue("password"); pw != "" {
-		srv.Password = pw
-	}
-	srv.Insecure = r.FormValue("insecure") == "1"
-	srv.ChassisID = strings.TrimSpace(r.FormValue("chassis_id"))
-	srv.Notes = strings.TrimSpace(r.FormValue("notes"))
-	labels, err := parseLabelsForm(r)
-	if err != nil {
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	srv.Labels = labels
-	mac, err := normalizeMACInput(r.FormValue("mac"))
-	if err != nil {
-		srv.MAC = strings.TrimSpace(r.FormValue("mac"))
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	srv.MAC = mac
-	prov, err := parseProvisionedForm(
-		r.FormValue("provisioned_hostname"),
-		r.FormValue("provisioned_ip_cidr"),
-		r.FormValue("provisioned_gw"),
-		r.FormValue("provisioned_dns"),
-	)
-	srv.ProvisionedHostname = prov.Hostname
-	srv.ProvisionedIPCIDR = prov.IPCIDR
-	srv.ProvisionedGW = prov.GW
-	srv.ProvisionedDNS = prov.DNS
-	if err != nil {
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	if strings.TrimSpace(srv.Name) == "" || strings.TrimSpace(srv.Username) == "" {
-		s.render(w, "server_form.html", formData("Name and username are required"))
-		return
-	}
-	if !declaredIdentityPresent(srv.ChassisID, srv.Endpoint, srv.MAC) {
-		s.render(w, "server_form.html", formData(errDeclaredIdentity))
-		return
-	}
-	if err := s.store.UpdateServer(*srv); err != nil {
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	if err := s.store.SetServerLabels(srv.ID, labels); err != nil {
-		s.render(w, "server_form.html", formData(err.Error()))
-		return
-	}
-	http.Redirect(w, r, fmt.Sprintf("/servers/%d", srv.ID), http.StatusSeeOther)
-}
-
 // Same identity rule as CSV import: username/password (and a name, on the form)
 // are required, and at least one of chassis ID, BMC endpoint, or BMC MAC.
 const errDeclaredIdentity = "Need at least one of chassis ID, Redfish endpoint, or iLO / BMC MAC"
@@ -805,113 +435,6 @@ func declaredIdentityPresent(chassisID, endpoint, mac string) bool {
 	return strings.TrimSpace(chassisID) != "" ||
 		strings.TrimSpace(endpoint) != "" ||
 		strings.TrimSpace(mac) != ""
-}
-
-func (s *Server) handleServerDelete(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	_ = s.store.DeleteServer(id)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
-
-func (s *Server) handleActionProbe(w http.ResponseWriter, r *http.Request) {
-	srv, err := s.serverFromPath(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	dest := fmt.Sprintf("/servers/%d", srv.ID)
-	if strings.TrimSpace(srv.Endpoint) == "" {
-		http.Redirect(w, r, dest+"?error="+urlQuery("set a BMC IP / Redfish endpoint first (Edit), then Probe"), http.StatusSeeOther)
-		return
-	}
-	var raw json.RawMessage
-	err = s.withServerLock(r.Context(), srv.ID, func(ctx context.Context) error {
-		var perr error
-		raw, perr = s.agent.Probe(srv)
-		return perr
-	})
-	if err != nil {
-		http.Redirect(w, r, dest+"?error="+urlQuery("probe failed: "+err.Error()), http.StatusSeeOther)
-		return
-	}
-	srv.Status = store.StatusBound
-	if err := s.store.UpdateServer(*srv); err != nil {
-		http.Redirect(w, r, dest+"?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	// Show a short probe payload for confirmation.
-	formatted := string(raw)
-	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err == nil {
-		if pretty, err := json.MarshalIndent(parsed, "", "  "); err == nil {
-			formatted = string(pretty)
-		}
-	}
-	s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-		Title: srv.Name, Authed: true, Server: srv,
-		Flash: "Probe OK — credentials work; server is now bound.",
-		Result: formatted, ResultKind: "probe",
-	}))
-}
-
-func (s *Server) handleActionInventory(w http.ResponseWriter, r *http.Request) {
-	s.runAction(w, r, "inventory", true, func(srv *store.Server) (json.RawMessage, error) {
-		return s.agent.Inventory(srv)
-	})
-}
-func (s *Server) handleActionBoot(w http.ResponseWriter, r *http.Request) {
-	s.runAction(w, r, "boot", false, func(srv *store.Server) (json.RawMessage, error) { return s.agent.Boot(srv) })
-}
-func (s *Server) handleActionVirtualMedia(w http.ResponseWriter, r *http.Request) {
-	s.runAction(w, r, "virtual-media", false, func(srv *store.Server) (json.RawMessage, error) {
-		return s.agent.VirtualMedia(srv)
-	})
-}
-func (s *Server) handleActionReset(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	resetType := normalizeResetType(r.FormValue("reset_type"))
-	if resetType == "" {
-		resetType = "ForceRestart"
-	}
-	s.runAction(w, r, "reset", false, func(srv *store.Server) (json.RawMessage, error) {
-		return s.agent.Reset(srv, map[string]string{"reset_type": resetType})
-	})
-}
-func (s *Server) handleActionMount(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	imageURL := strings.TrimSpace(r.FormValue("image_url"))
-	if imageURL == "" {
-		srv, err := s.serverFromPath(r)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-			Title: srv.Name, Authed: true, Server: srv,
-			Error: "image_url is required — pick a media file or enter a URL",
-		}))
-		return
-	}
-	body := map[string]any{
-		"image_url": imageURL,
-		"boot_once": r.FormValue("boot_once") == "1",
-		"reboot":    r.FormValue("reboot") == "1",
-	}
-	s.runAction(w, r, "mount", false, func(srv *store.Server) (json.RawMessage, error) {
-		return s.agent.MountMedia(srv, body)
-	})
-}
-
-func (s *Server) handleActionConvertUEFI(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	reboot := r.FormValue("reboot") != "0"
-	s.runAction(w, r, "convert-uefi", false, func(srv *store.Server) (json.RawMessage, error) {
-		return s.agent.ConvertToUEFI(srv, map[string]any{"reboot": reboot})
-	})
 }
 
 // handleExportInventory serves the last cached inventory from SQLite (no Redfish call),
@@ -949,108 +472,6 @@ func (s *Server) handleExportInventory(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-func (s *Server) runAction(w http.ResponseWriter, r *http.Request, kind string, persist bool, fn func(*store.Server) (json.RawMessage, error)) {
-	srv, err := s.serverFromPath(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	if srv.Status == store.StatusDeclared {
-		s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-			Title: srv.Name, Authed: true, Server: srv,
-			Error: "server is still declared — Probe with credentials (or wait for OOB DHCP bind) before Redfish actions",
-		}))
-		return
-	}
-	if strings.TrimSpace(srv.Endpoint) == "" {
-		s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-			Title: srv.Name, Authed: true, Server: srv,
-			Error: "no BMC endpoint yet — set an IP and Probe, or wait for OOB DHCP bind",
-		}))
-		return
-	}
-	var raw json.RawMessage
-	err = s.withServerLock(r.Context(), srv.ID, func(ctx context.Context) error {
-		var aerr error
-		raw, aerr = fn(srv)
-		return aerr
-	})
-	if err != nil {
-		s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-			Title: srv.Name, Authed: true, Server: srv, Error: err.Error(),
-		}))
-		return
-	}
-
-	formatted := string(raw)
-	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err == nil {
-		if pretty, err := json.MarshalIndent(parsed, "", "  "); err == nil {
-			formatted = string(pretty)
-		}
-	}
-
-	fetchedAt := ""
-	if persist {
-		if err := s.store.SaveSnapshot(srv.ID, kind, formatted); err != nil {
-			s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-				Title: srv.Name, Authed: true, Server: srv,
-				Error: "inventory ok but failed to cache: " + err.Error(),
-				Result: formatted, ResultKind: kind,
-			}))
-			return
-		}
-		fetchedAt = time.Now().Local().Format("2006-01-02 15:04:05 MST")
-		if kind == "inventory" {
-			if _, err := s.applyChassisIDFromInventory(srv, formatted); err != nil {
-				s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-					Title: srv.Name, Authed: true, Server: srv,
-					Error: "inventory cached but chassis_id update failed: " + err.Error(),
-					Result: formatted, ResultKind: kind, ResultFetchedAt: fetchedAt,
-				}))
-				return
-			}
-			if err := s.store.RefreshHardwareFactsFromInventory(srv.ID, formatted); err != nil {
-				s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-					Title: srv.Name, Authed: true, Server: srv,
-					Error: "inventory cached but hardware facts update failed: " + err.Error(),
-					Result: formatted, ResultKind: kind, ResultFetchedAt: fetchedAt,
-				}))
-				return
-			}
-		}
-	}
-
-	s.render(w, "server_detail.html", s.withMediaCatalog(pageData{
-		Title: srv.Name, Authed: true, Server: srv,
-		Result: formatted, ResultKind: kind, ResultFetchedAt: fetchedAt,
-	}))
-}
-
-// withMediaCatalog loads copper_bmc's OOB media folder listing for the mount UI.
-func (s *Server) withMediaCatalog(data pageData) pageData {
-	cat, err := s.agent.MediaFiles()
-	if err != nil {
-		data.MediaError = err.Error()
-		return data
-	}
-	data.MediaBaseURL = strings.TrimRight(cat.BaseURL, "/")
-	data.MediaFolder = cat.Folder
-	data.MediaNote = cat.Note
-	data.MediaFiles = make([]mediaFileRow, 0, len(cat.Files))
-	for _, f := range cat.Files {
-		row := mediaFileRow{
-			Path:      f.Path,
-			SizeHuman: formatByteSize(f.Size),
-		}
-		if data.MediaBaseURL != "" {
-			row.URL = data.MediaBaseURL + "/" + strings.TrimLeft(f.Path, "/")
-		}
-		data.MediaFiles = append(data.MediaFiles, row)
-	}
-	return data
-}
-
 func formatByteSize(n int64) string {
 	if n < 1024 {
 		return fmt.Sprintf("%d B", n)
@@ -1081,25 +502,6 @@ func sanitizeFilename(s string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-._")
-}
-
-func (s *Server) handleDHCPGet(w http.ResponseWriter, r *http.Request) {
-	data := s.dhcpPageData("")
-	if flash := r.URL.Query().Get("flash"); flash != "" {
-		data.Flash = flash
-	}
-	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
-		data.Error = errMsg
-	}
-	s.render(w, "dhcp.html", data)
-}
-
-func (s *Server) handleActivityPage(w http.ResponseWriter, _ *http.Request) {
-	s.render(w, "activity.html", pageData{
-		Title:    "Agent activity",
-		Authed:   true,
-		AgentURL: s.cfg.AgentBaseURL(),
-	})
 }
 
 func (s *Server) handleActivityAPI(w http.ResponseWriter, r *http.Request) {
@@ -1209,48 +611,6 @@ func (s *Server) handleLocalDHCPLeasesAPI(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (s *Server) handleDHCPSave(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	cfg := dhcpFromForm(r, false)
-	cfg.NextServer = ""
-	cfg.BootFile = ""
-	if err := s.store.SaveAgentDHCPConfig(cfg); err != nil {
-		data := s.dhcpPageData("")
-		data.Error = err.Error()
-		data.DHCP = cfg
-		s.fillDHCPFormTexts(&data)
-		s.render(w, "dhcp.html", data)
-		return
-	}
-	if err := s.pushDHCP(cfg); err != nil {
-		http.Redirect(w, r, "/dhcp/oob?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, "/dhcp/oob?flash="+urlQuery("Saved and pushed to agent"), http.StatusSeeOther)
-}
-
-func (s *Server) handleDHCPPush(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.store.GetAgentDHCPConfig()
-	if err != nil {
-		http.Redirect(w, r, "/dhcp/oob?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	if err := s.pushDHCP(cfg); err != nil {
-		http.Redirect(w, r, "/dhcp/oob?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, "/dhcp/oob?flash="+urlQuery("Pushed to agent"), http.StatusSeeOther)
-}
-
-func (s *Server) handleDHCPSync(w http.ResponseWriter, r *http.Request) {
-	res := s.reconcileOOBDHCP()
-	if res.Error != "" {
-		http.Redirect(w, r, "/dhcp/oob?error="+urlQuery(res.Error), http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, "/dhcp/oob?flash="+urlQuery(formatSyncFlash(res)), http.StatusSeeOther)
-}
-
 func formatSyncFlash(res BindResult) string {
 	msg := fmt.Sprintf("Synced from agent: %d lease(s), %d matched, %d updated, %d unmatched; LLDP: %d neighbor(s), %d enriched",
 		res.LeasesSeen, res.Bound, res.Updated, res.Unmatched, res.LLDPSeen, res.LLDPEnriched)
@@ -1258,56 +618,6 @@ func formatSyncFlash(res BindResult) string {
 		msg += " — LLDP skipped: " + res.LLDPWarning
 	}
 	return msg
-}
-
-func (s *Server) handleDataDHCPGet(w http.ResponseWriter, r *http.Request) {
-	data := s.dataDHCPPageData("")
-	if flash := r.URL.Query().Get("flash"); flash != "" {
-		data.Flash = flash
-	}
-	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
-		data.Error = errMsg
-	}
-	s.render(w, "dhcp_data.html", data)
-}
-
-func (s *Server) handleDataDHCPSave(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	cfg := dhcpFromForm(r, true)
-	if err := s.store.SaveLocalDHCPConfig(cfg); err != nil {
-		data := s.dataDHCPPageData(err.Error())
-		data.DHCP = cfg
-		// Rebuild pickers against the submitted (unsaved) config.
-		leaseByMAC := map[string]string{}
-		for _, l := range data.Leases {
-			mac, e := normalizeMACInput(l.MAC)
-			if e != nil || mac == "" || l.IP == "" {
-				continue
-			}
-			leaseByMAC[strings.ToLower(mac)] = l.IP
-		}
-		s.fillDataDHCPFormTexts(&data, s.listInventoryHostNICs(), leaseByMAC)
-		s.render(w, "dhcp_data.html", data)
-		return
-	}
-	if err := s.applyLocalDHCP(cfg); err != nil {
-		http.Redirect(w, r, "/dhcp/data?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, "/dhcp/data?flash="+urlQuery("Saved and applied on this host"), http.StatusSeeOther)
-}
-
-func (s *Server) handleDataDHCPApply(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.store.GetLocalDHCPConfig()
-	if err != nil {
-		http.Redirect(w, r, "/dhcp/data?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	if err := s.applyLocalDHCP(cfg); err != nil {
-		http.Redirect(w, r, "/dhcp/data?error="+urlQuery(err.Error()), http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, "/dhcp/data?flash="+urlQuery("Applied on this host"), http.StatusSeeOther)
 }
 
 func (s *Server) applyLocalDHCP(cfg copper_dhcp.Config) error {
@@ -1866,22 +1176,6 @@ func (s *Server) serverFromPath(r *http.Request) (*store.Server, error) {
 
 func pathID(r *http.Request) (int64, error) {
 	return strconv.ParseInt(r.PathValue("id"), 10, 64)
-}
-
-func (s *Server) render(w http.ResponseWriter, page string, data pageData) {
-	t := s.pages[page]
-	if t == nil {
-		http.Error(w, "template missing", 500)
-		return
-	}
-	if data.StaticVersion == "" {
-		data.StaticVersion = s.staticVer
-	}
-	s.fillAgentMeta(&data)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := t.ExecuteTemplate(w, "layout", data); err != nil {
-		http.Error(w, err.Error(), 500)
-	}
 }
 
 // fillAgentMeta stamps mode / last-seen onto every page (poll uses heartbeat cache).

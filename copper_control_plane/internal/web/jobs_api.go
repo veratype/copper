@@ -10,10 +10,6 @@ import (
 	"copper_control_plane/internal/store"
 )
 
-func (s *Server) handleJobsPage(w http.ResponseWriter, _ *http.Request) {
-	s.render(w, "jobs.html", pageData{Title: "Jobs", Authed: true})
-}
-
 func (s *Server) handleAPIJobGet(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("job_id"))
 	if id == "" {
