@@ -54,6 +54,25 @@ func Issue(privateKey ed25519.PrivateKey, fp string, features []string, validUnt
 		base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
+// BoundFingerprint returns the machine id stored in a copper1 blob.
+// Empty string means the blob is missing or unreadable.
+func BoundFingerprint(cert string) string {
+	cert = strings.TrimSpace(cert)
+	parts := strings.Split(cert, ".")
+	if len(parts) != 3 || parts[0] != certPrefix {
+		return ""
+	}
+	body, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var p CertPayload
+	if err := json.Unmarshal(body, &p); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(p.FP)
+}
+
 // ParseCert verifies signature with publicKey and returns the payload.
 // It does not check fingerprint match or expiry — call ValidFor for that.
 func ParseCert(cert string, publicKey ed25519.PublicKey) (CertPayload, error) {

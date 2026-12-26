@@ -43,22 +43,37 @@ func (c *Client) logf(level, format string, args ...any) {
 }
 
 func (c *Client) connect(t Target) (*gofish.APIClient, error) {
+	return c.connectWithAuth(t, false)
+}
+
+func (c *Client) connectWithAuth(t Target, basicAuth bool) (*gofish.APIClient, error) {
 	if strings.TrimSpace(t.Endpoint) == "" {
 		return nil, fmt.Errorf("bmc endpoint is required")
 	}
 	if strings.TrimSpace(t.Username) == "" {
 		return nil, fmt.Errorf("bmc username is required")
 	}
-	endpoint := strings.TrimRight(t.Endpoint, "/")
-	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
-		endpoint = "https://" + endpoint
-	}
+	endpoint := normalizeEndpoint(t.Endpoint)
 	return gofish.Connect(gofish.ClientConfig{
-		Endpoint: endpoint,
-		Username: t.Username,
-		Password: t.Password,
-		Insecure: t.Insecure,
+		Endpoint:  endpoint,
+		Username:  t.Username,
+		Password:  t.Password,
+		Insecure:  t.Insecure,
+		BasicAuth: basicAuth,
 	})
+}
+
+func closeAPI(api *gofish.APIClient, basicAuth bool) {
+	if api == nil {
+		return
+	}
+	if basicAuth {
+		if api.HTTPClient != nil {
+			api.HTTPClient.CloseIdleConnections()
+		}
+		return
+	}
+	api.Logout()
 }
 
 // Component inventory ---------------------------------------------------------
@@ -1303,6 +1318,12 @@ func (c *Client) SetBoot(t Target, req SetBootRequest) (*BootInfo, error) {
 	if req.Mode != "" {
 		boot.BootSourceOverrideMode = schemas.BootSourceOverrideMode(req.Mode)
 	}
+	if isLenovoBMC(api.Service, sys) {
+		if err := patchSystemBootDirect(api, sys, boot); err != nil {
+			return nil, fmt.Errorf("set boot: %w", err)
+		}
+		return c.Boot(t)
+	}
 	if err := sys.SetBoot(boot); err != nil {
 		return nil, fmt.Errorf("set boot: %w", err)
 	}
@@ -1463,18 +1484,59 @@ func (c *Client) MountBootMedia(t Target, req MountMediaRequest) (map[string]any
 	c.logf("info", "virtual-media mount start bmc=%s image=%s boot_target_req=%q boot_once=%v reboot=%v device_id=%q",
 		t.Endpoint, req.ImageURL, req.BootTarget, bootOnce, req.Reboot, req.DeviceID)
 
-	api, err := c.connect(t)
+	isLenovo := probeServiceRootLenovo(t)
+	basicAuth := isLenovo
+	if isLenovo {
+		c.logf("info", "virtual-media detected Lenovo BMC via /redfish/v1/ — using HTTP Basic Auth (avoids XCC session-logout unmount)")
+	}
+
+	api, err := c.connectWithAuth(t, basicAuth)
 	if err != nil {
 		return nil, fmt.Errorf("redfish connect: %w", err)
 	}
-	defer api.Logout()
+	defer func() {
+		closeAPI(api, basicAuth)
+	}()
+
+	// Fallback Lenovo detection in case /redfish/v1/ was auth-gated or omitted Vendor/Oem.
+	if !isLenovo {
+		if isLenovoServiceRoot(api.Service) {
+			isLenovo = true
+		} else if probeSys, sysErr := firstSystem(api); sysErr == nil && isLenovoSystem(probeSys) {
+			isLenovo = true
+		}
+	}
 
 	candidates, err := listVirtualMediaCandidates(api, req.DeviceID)
 	if err != nil {
 		c.logf("error", "virtual-media device discovery failed: %v", err)
 		return nil, err
 	}
-	c.logf("info", "virtual-media discovered %d candidate slot(s)", len(candidates))
+	if !isLenovo && isLenovoVirtualMediaSlots(candidates) {
+		isLenovo = true
+	}
+
+	// If Lenovo was detected after connecting with a Redfish session, switch to
+	// HTTP Basic Auth BEFORE mounting so logout cannot auto-unmount the ISO.
+	if isLenovo && !basicAuth {
+		c.logf("info", "virtual-media detected Lenovo BMC — reconnecting with HTTP Basic Auth before mount")
+		api.Logout()
+		basicAuth = true
+		api, err = c.connectWithAuth(t, true)
+		if err != nil {
+			return nil, fmt.Errorf("redfish reconnect (basic auth): %w", err)
+		}
+		candidates, err = listVirtualMediaCandidates(api, req.DeviceID)
+		if err != nil {
+			c.logf("error", "virtual-media device discovery failed: %v", err)
+			return nil, err
+		}
+	}
+
+	if isLenovo && req.DeviceID == "" {
+		candidates = orderLenovoVirtualMediaCandidates(candidates)
+	}
+	c.logf("info", "virtual-media discovered %d candidate slot(s) (lenovo=%v basic_auth=%v)", len(candidates), isLenovo, basicAuth)
 	for i, cand := range candidates {
 		c.logf("info", "virtual-media candidate[%d] id=%s name=%q source=%s inserted=%v types=%v supports_insert=%v",
 			i, cand.vm.ID, cand.vm.Name, cand.source, derefBool(cand.vm.Inserted), vmMediaTypes(cand.vm), cand.vm.SupportsMediaInsert)
@@ -1490,10 +1552,21 @@ func (c *Client) MountBootMedia(t Target, req MountMediaRequest) (map[string]any
 	for i, cand := range candidates {
 		c.logf("info", "virtual-media trying slot %d/%d id=%s name=%q source=%s",
 			i+1, len(candidates), cand.vm.ID, cand.vm.Name, cand.source)
-		m, atts, insertErr := c.insertMediaRobust(cand.vm, cand.source, req.ImageURL)
+		var (
+			m         string
+			atts      []insertAttempt
+			insertErr error
+			mountedVM *schemas.VirtualMedia
+		)
+		if isLenovo {
+			mountedVM, m, atts, insertErr = c.insertMediaRobustLenovo(api, cand.vm, cand.source, req.ImageURL)
+		} else {
+			m, atts, insertErr = c.insertMediaRobust(cand.vm, cand.source, req.ImageURL)
+			mountedVM = cand.vm
+		}
 		attempts = append(attempts, atts...)
 		if insertErr == nil {
-			vm, source, method = cand.vm, cand.source, m
+			vm, source, method = mountedVM, cand.source, m
 			lastErr = nil
 			c.logf("info", "virtual-media slot %s accepted insert via %s", cand.vm.ID, m)
 			break
@@ -1512,61 +1585,78 @@ func (c *Client) MountBootMedia(t Target, req MountMediaRequest) (map[string]any
 	if err != nil {
 		return nil, err
 	}
+	if !isLenovo && isLenovoSystem(sys) {
+		isLenovo = true
+	}
 
 	var allowed []string
 	for _, at := range sys.Boot.AllowableBootSourceOverrideTargetValues {
 		allowed = append(allowed, string(at))
 	}
 	bootTargets := mediaBootTargetCandidates(req.BootTarget, allowed, sys.Manufacturer)
-	c.logf("info", "virtual-media insert settled method=%s device=%s manufacturer=%q allowed_targets=%v trying=%v once=%v",
-		method, vmLabel(vm), sys.Manufacturer, allowed, bootTargets, bootOnce)
+	c.logf("info", "virtual-media insert settled method=%s device=%s manufacturer=%q lenovo=%v allowed_targets=%v trying=%v once=%v",
+		method, vmLabel(vm), sys.Manufacturer, isLenovo, allowed, bootTargets, bootOnce)
 
 	enabled := schemas.OnceBootSourceOverrideEnabled
 	if !bootOnce {
 		enabled = schemas.ContinuousBootSourceOverrideEnabled
 	}
 
-	// Always request UEFI for the one-shot media boot so the live OS has
-	// /sys/firmware/efi (needed for efibootmgr). Ignored if BIOS is pure Legacy
-	// — use ConvertToUEFI for the persistent BootModeSelect/BootMode change.
-	bootMode := schemas.UEFIBootSourceOverrideMode
 	var bootTarget string
 	var bootErr error
 	var modeApplied bool
-	for _, cand := range bootTargets {
-		bootErr = sys.SetBoot(&schemas.Boot{
-			BootSourceOverrideTarget:  schemas.BootSource(cand),
-			BootSourceOverrideEnabled: enabled,
-			BootSourceOverrideMode:    bootMode,
-		})
-		if bootErr == nil {
-			bootTarget = cand
-			modeApplied = true
-			break
+	if isLenovo {
+		var freshSys *schemas.ComputerSystem
+		freshSys, bootTarget, modeApplied, bootErr = c.setBootOverrideLenovo(api, sys, bootTargets, enabled)
+		if bootErr != nil {
+			c.logf("error", "lenovo virtual-media set boot failed on all targets %v: %v", bootTargets, bootErr)
+			return nil, fmt.Errorf("set one-time boot to virtual media: %w", bootErr)
 		}
-		c.logf("warn", "virtual-media set boot target=%s mode=UEFI failed: %v", cand, bootErr)
-	}
-	if bootTarget == "" {
-		// Some BMCs reject BootSourceOverrideMode; retry without so Mount still works.
-		c.logf("warn", "virtual-media UEFI override mode rejected on all targets — retrying without mode")
+		if freshSys != nil {
+			sys = freshSys
+		}
+		// Lenovo XCC2 actions do not require If-Match; avoid stale-ETag 412 on Reset.
+		sys.DisableEtagMatch(true)
+	} else {
+		// Always request UEFI for the one-shot media boot so the live OS has
+		// /sys/firmware/efi (needed for efibootmgr). Ignored if BIOS is pure Legacy
+		// — use ConvertToUEFI for the persistent BootModeSelect/BootMode change.
+		bootMode := schemas.UEFIBootSourceOverrideMode
 		for _, cand := range bootTargets {
 			bootErr = sys.SetBoot(&schemas.Boot{
 				BootSourceOverrideTarget:  schemas.BootSource(cand),
 				BootSourceOverrideEnabled: enabled,
+				BootSourceOverrideMode:    bootMode,
 			})
 			if bootErr == nil {
 				bootTarget = cand
+				modeApplied = true
 				break
 			}
-			c.logf("warn", "virtual-media set boot target=%s failed: %v", cand, bootErr)
+			c.logf("warn", "virtual-media set boot target=%s mode=UEFI failed: %v", cand, bootErr)
 		}
-	}
-	if bootTarget == "" {
-		if bootErr == nil {
-			bootErr = fmt.Errorf("no boot target candidates")
+		if bootTarget == "" {
+			// Some BMCs reject BootSourceOverrideMode; retry without so Mount still works.
+			c.logf("warn", "virtual-media UEFI override mode rejected on all targets — retrying without mode")
+			for _, cand := range bootTargets {
+				bootErr = sys.SetBoot(&schemas.Boot{
+					BootSourceOverrideTarget:  schemas.BootSource(cand),
+					BootSourceOverrideEnabled: enabled,
+				})
+				if bootErr == nil {
+					bootTarget = cand
+					break
+				}
+				c.logf("warn", "virtual-media set boot target=%s failed: %v", cand, bootErr)
+			}
 		}
-		c.logf("error", "virtual-media set boot failed on all targets %v: %v", bootTargets, bootErr)
-		return nil, fmt.Errorf("set one-time boot to virtual media: %w", bootErr)
+		if bootTarget == "" {
+			if bootErr == nil {
+				bootErr = fmt.Errorf("no boot target candidates")
+			}
+			c.logf("error", "virtual-media set boot failed on all targets %v: %v", bootTargets, bootErr)
+			return nil, fmt.Errorf("set one-time boot to virtual media: %w", bootErr)
+		}
 	}
 	c.logf("info", "virtual-media boot override set ok target=%s enabled=%s mode_uefi=%v", bootTarget, enabled, modeApplied)
 
@@ -1584,6 +1674,9 @@ func (c *Client) MountBootMedia(t Target, req MountMediaRequest) (map[string]any
 	}
 
 	if req.Reboot {
+		if isLenovo && req.ResetType == "" && sys.PowerState == schemas.OffPowerState {
+			resetType = string(schemas.OnResetType)
+		}
 		c.logf("info", "virtual-media issuing reset type=%s", resetType)
 		if _, err := sys.Reset(schemas.ResetType(resetType)); err != nil {
 			c.logf("error", "virtual-media reset failed after successful mount: %v", err)

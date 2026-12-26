@@ -589,6 +589,16 @@
   function arrays(){ return cfg && cfg.arrays ? cfg.arrays : []; }
   function ports(){ return cfg && cfg.ports ? cfg.ports : []; }
   function drive(addr){ return drives().find(function(d){ return d.addr===addr; }); }
+  // Bay numbers restart on each MegaRAID enclosure / Smart Array port, so match
+  // port + bay. Addr is "enc:slot" (MegaRAID) or "port:box:bay" (Smart Array).
+  function driveOnPortBay(portName, bay){
+    var wantPort = String(portName == null ? "" : portName);
+    var wantBay = Number(bay);
+    return drives().find(function(d){
+      if(Number(d.bay) !== wantBay) return false;
+      return String(d.addr || "").split(":")[0] === wantPort;
+    }) || null;
+  }
   // All virtual drives that claim this PD — MegaRAID can slice one DG into several VDs.
   function arraysOf(addr){
     var byMember = arrays().filter(function(a){ return (a.drives||[]).indexOf(addr)>=0; });
@@ -783,7 +793,7 @@
     ports().forEach(function(p){
       var port=document.createElement("div"); port.className="port"; port.dataset.port="Port "+p.name;
       (p.bays||[]).forEach(function(bay){
-        var d=drives().find(function(x){ return x.bay===bay; });
+        var d=driveOnPortBay(p.name, bay);
         var b=document.createElement("button"); b.className="bay"; b.type="button";
         if(!d){ b.classList.add("empty"); b.disabled=true; b.innerHTML='<span class="num">bay '+bay+'</span><span class="kind">empty</span>'; port.appendChild(b); return; }
         var role=driveRole(d);

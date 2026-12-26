@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -22,8 +23,13 @@ import (
 	"copper_dhcp"
 )
 
+var errNotMatched = errors.New("not matched")
+
 func main() {
 	if err := run(); err != nil {
+		if errors.Is(err, errNotMatched) {
+			os.Exit(1)
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -34,9 +40,17 @@ func run() error {
 	if len(os.Args) >= 2 && os.Args[1] == "fingerprint" {
 		return runFingerprint(os.Args[2:])
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "check" {
+		return runCheck(os.Args[2:])
+	}
 
 	cfgPath := flag.String("config", "config.yaml", "path to config.yaml")
+	check := flag.Bool("check", false, "print whether this machine matches config.yaml")
 	flag.Parse()
+
+	if *check {
+		return printCheck(*cfgPath)
+	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -141,8 +155,13 @@ func runFingerprint(args []string) error {
 	fs := flag.NewFlagSet("fingerprint", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	quiet := fs.Bool("q", false, "print only the fingerprint id")
+	check := fs.Bool("check", false, "print whether this machine matches config.yaml")
+	cfgPath := fs.String("config", "config.yaml", "path to config.yaml")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *check {
+		return printCheck(*cfgPath)
 	}
 	facts := license.Collect()
 	if *quiet {
@@ -151,4 +170,29 @@ func runFingerprint(args []string) error {
 	}
 	fmt.Print(license.FormatFacts(facts))
 	return nil
+}
+
+func runCheck(args []string) error {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "config.yaml", "path to config.yaml")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return printCheck(*cfgPath)
+}
+
+func printCheck(cfgPath string) error {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	local := license.Fingerprint()
+	bound := license.BoundFingerprint(cfg.License)
+	if bound != "" && bound == local {
+		fmt.Println("matched")
+		return nil
+	}
+	fmt.Println("not matched")
+	return errNotMatched
 }
