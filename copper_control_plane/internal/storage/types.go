@@ -63,18 +63,25 @@ type Port struct {
 	Bays []int  `json:"bays"`
 }
 
+// DetectedController identifies one hardware RAID controller slot discovered on a host.
+type DetectedController struct {
+	Slot  int    `json:"slot"`
+	Model string `json:"model,omitempty"`
+}
+
 // Controller is the JSON shape the storage console expects (vendor-neutral).
 type Controller struct {
-	Family Family  `json:"family"`
-	Tool   string  `json:"tool"`
-	Slot   int     `json:"slot"`
-	Model  string  `json:"model"`
-	Serial string  `json:"serial"`
-	Mode   string  `json:"mode"`
-	Status string  `json:"status"`
-	Ports  []Port  `json:"ports"`
-	Drives []Drive `json:"drives"`
-	Arrays []Array `json:"arrays"`
+	Family      Family               `json:"family"`
+	Tool        string               `json:"tool"`
+	Slot        int                  `json:"slot"`
+	Model       string               `json:"model"`
+	Serial      string               `json:"serial"`
+	Mode        string               `json:"mode"`
+	Status      string               `json:"status"`
+	Ports       []Port               `json:"ports"`
+	Drives      []Drive              `json:"drives"`
+	Arrays      []Array              `json:"arrays"`
+	Controllers []DetectedController `json:"controllers,omitempty"`
 	// HBAOnly is true for adapters that speak storcli but cannot create hardware
 	// RAID VDs (e.g. Broadcom HBA 9500-8i). Copper still runs requested commands;
 	// Create / set-good style ops are expected to fail on the card.
@@ -106,15 +113,16 @@ func (c *Controller) Normalize() {
 
 // DetectResult is persisted after a successful (or failed) live-OS probe.
 type DetectResult struct {
-	OK         bool      `json:"ok"`
-	Family     Family    `json:"family"`
-	Tool       string    `json:"tool,omitempty"`
-	Model      string    `json:"model,omitempty"`
-	Slot       int       `json:"slot,omitempty"`
-	DataIP     string    `json:"data_ip,omitempty"`
-	Error      string    `json:"error,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	DetectedAt time.Time `json:"detected_at"`
+	OK          bool                 `json:"ok"`
+	Family      Family               `json:"family"`
+	Tool        string               `json:"tool,omitempty"`
+	Model       string               `json:"model,omitempty"`
+	Slot        int                  `json:"slot,omitempty"`
+	Controllers []DetectedController `json:"controllers,omitempty"`
+	DataIP      string               `json:"data_ip,omitempty"`
+	Error       string               `json:"error,omitempty"`
+	Detail      string               `json:"detail,omitempty"`
+	DetectedAt  time.Time            `json:"detected_at"`
 }
 
 // SnapshotKind is the store.snapshots kind for DetectResult JSON.

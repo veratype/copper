@@ -127,6 +127,7 @@
         },
         selectedIds: new Set(),
         rowStatus: {},
+        hwFilterOpen: false,
         zipIds: [],
         mountPanelOpen: false,
         labelsPanelOpen: false,
@@ -154,6 +155,7 @@
         key: "",
         ids: [],
         meta: [],
+        slot: null,
         cfg: null,
         batchCompatible: true,
         batchBlockedReason: "",
@@ -1848,10 +1850,16 @@
       return q;
     }
 
+    function countActiveHWFilters(f) {
+      var n = 0;
+      ["cpu", "cpu_min", "ram_min", "ram_max", "gpu", "gpu_type", "nic_min", "psu_min", "hdd_min", "nvme_min", "ssd_min"].forEach(function (k) {
+        if (f[k]) n++;
+      });
+      return n;
+    }
+
     function isFilterActive(f) {
-      return !!(f.q || f.status || (f.labels && f.labels.length) ||
-        f.cpu || f.cpu_min || f.ram_min || f.ram_max || f.gpu || f.gpu_type ||
-        f.nic_min || f.psu_min || f.hdd_min || f.nvme_min || f.ssd_min);
+      return !!(f.q || f.status || (f.labels && f.labels.length) || countActiveHWFilters(f) > 0);
     }
 
     function isPowerCycleAction(action) {
@@ -1911,9 +1919,26 @@
         if (job.type === "redfish.inventory") {
           if (st.zipIds.indexOf(String(sid)) < 0) st.zipIds.push(String(sid));
         }
-        st.rowStatus[String(sid)] = { busy: false, msg: shortType(job.type) + " ok", ok: true };
+        st.rowStatus[String(sid)] = {
+          busy: false,
+          msg: shortType(job.type) + " ok",
+          fullError: "",
+          jobId: job.id || "",
+          jobType: job.type || "",
+          ok: true,
+          expanded: false,
+        };
       } else if (job.status === "error" || job.status === "cancelled") {
-        st.rowStatus[String(sid)] = { busy: false, msg: String(job.error || job.status).split("\n")[0], ok: false };
+        var fullErr = String(job.error || job.status || "failed").trim();
+        st.rowStatus[String(sid)] = {
+          busy: false,
+          msg: fullErr.split("\n")[0],
+          fullError: fullErr,
+          jobId: job.id || "",
+          jobType: job.type || "",
+          ok: false,
+          expanded: true,
+        };
       }
       Store.emit("servers");
     });
@@ -2030,37 +2055,88 @@
         var tbl = $("servers-table");
         if (!tbl) return;
         var busy = Jobs.busyMap();
+        var errCount = 0;
+        var openErrCount = 0;
         tbl.querySelectorAll("tr[data-server-id]").forEach(function (row) {
           var id = row.getAttribute("data-server-id");
           var info = busy[id];
           var rs = st.rowStatus[id];
           var spin = row.querySelector(".row-status");
-          var note = row.querySelector(".row-msg");
+          var slot = row.querySelector(".srv-status-slot");
+          var errRow = tbl.querySelector('tr.srv-error-row[data-error-for="' + id + '"]');
           if (info) {
             row.classList.add("is-server-busy");
+            row.classList.remove("has-error-open");
             if (spin) { spin.hidden = false; spin.setAttribute("aria-hidden", "false"); }
-            if (note) {
-              note.hidden = false;
-              note.textContent = shortType(info.type) + " · " + (info.phase || info.status || "busy");
-              note.classList.remove("is-ok", "is-error");
+            if (slot) {
+              slot.hidden = false;
+              var busyLabel = shortType(info.type) + " · " + (info.phase || info.status || "busy");
+              slot.innerHTML = '<span class="srv-row-pill" title="' + esc(busyLabel) + '">' + esc(busyLabel) + "</span>";
             }
+            if (errRow) errRow.hidden = true;
           } else {
             row.classList.remove("is-server-busy");
             if (spin) { spin.hidden = true; spin.setAttribute("aria-hidden", "true"); }
-            if (note) {
-              if (rs && rs.msg) {
-                note.hidden = false;
-                note.textContent = rs.msg;
-                note.classList.toggle("is-ok", rs.ok === true);
-                note.classList.toggle("is-error", rs.ok === false);
-              } else {
-                note.hidden = true;
-                note.textContent = "";
-                note.classList.remove("is-ok", "is-error");
+            if (rs && rs.ok === false && (rs.fullError || rs.msg)) {
+              errCount++;
+              var isOpen = rs.expanded !== false;
+              if (isOpen) openErrCount++;
+              var errKind = rs.jobType ? shortType(rs.jobType) : "error";
+              var fullText = rs.fullError || rs.msg || "failed";
+              row.classList.toggle("has-error-open", isOpen);
+              if (slot) {
+                slot.hidden = false;
+                slot.innerHTML =
+                  '<button type="button" class="srv-row-pill is-error srv-error-toggle" data-id="' + esc(id) + '" aria-expanded="' + (isOpen ? "true" : "false") + '" title="' + esc(fullText) + '">' +
+                    "Error · " + esc(errKind) + (isOpen ? " ▾" : " ▸") +
+                  "</button>";
+              }
+              if (errRow) {
+                errRow.hidden = !isOpen;
+                var td = errRow.querySelector("td");
+                if (td) {
+                  var jobLink = rs.jobId
+                    ? '<a class="btn ghost" href="/jobs?id=' + encodeURIComponent(rs.jobId) + '" data-copper-nav>View job</a>'
+                    : "";
+                  td.innerHTML =
+                    '<div class="srv-error-box">' +
+                      '<div class="srv-error-main">' +
+                        '<span class="srv-error-tag">' + esc(errKind) + " failed</span>" +
+                        '<pre class="srv-error-text">' + esc(fullText) + "</pre>" +
+                      "</div>" +
+                      '<div class="srv-error-acts">' +
+                        jobLink +
+                        '<button type="button" class="btn ghost srv-error-dismiss" data-id="' + esc(id) + '" title="Dismiss error">Dismiss</button>' +
+                      "</div>" +
+                    "</div>";
+                }
+              }
+            } else {
+              row.classList.remove("has-error-open");
+              if (errRow) errRow.hidden = true;
+              if (slot) {
+                if (rs && rs.msg) {
+                  slot.hidden = false;
+                  slot.innerHTML =
+                    '<span class="srv-row-pill' + (rs.ok === true ? " is-ok" : "") + '" title="' + esc(rs.msg) + '">' + esc(rs.msg) + "</span>" +
+                    (rs.ok === true ? '<button type="button" class="srv-row-pill-clear srv-error-dismiss" data-id="' + esc(id) + '" title="Clear status">×</button>' : "");
+                } else {
+                  slot.hidden = true;
+                  slot.innerHTML = "";
+                }
               }
             }
           }
         });
+
+        var errWrap = $("batch-errors-wrap");
+        if (errWrap) {
+          errWrap.hidden = errCount === 0;
+          var errBadge = $("batch-errors-badge");
+          if (errBadge) errBadge.textContent = errCount + " error" + (errCount === 1 ? "" : "s");
+          var toggleBtn = $("batch-toggle-errors");
+          if (toggleBtn) toggleBtn.textContent = openErrCount > 0 ? "Collapse errors" : "Show errors";
+        }
       }
 
       function loadMediaCatalog() {
@@ -2116,20 +2192,36 @@
         var queuedIds = [], fail = 0, done = 0;
         await mapPool(sel, executors, async function (srv) {
           var id = String(srv.id);
-          st.rowStatus[id] = { busy: true, msg: "queueing…", ok: null };
+          st.rowStatus[id] = { busy: true, msg: "queueing…", fullError: "", jobId: "", jobType: label, ok: null, expanded: false };
           paintBusyRows();
           try {
             var data = await actionFn(srv);
             if (data && data.job_id) Jobs.track(data.job_id);
             if (data && data.jobs) Jobs.trackMany(data.jobs);
             var jobId = data && data.job_id;
-            st.rowStatus[id] = { busy: !!jobId, msg: jobId ? ("queued · " + String(jobId).slice(0, 8)) : "ok", ok: jobId ? null : true };
+            st.rowStatus[id] = {
+              busy: !!jobId,
+              msg: jobId ? ("queued · " + String(jobId).slice(0, 8)) : "ok",
+              fullError: "",
+              jobId: jobId || "",
+              jobType: label,
+              ok: jobId ? null : true,
+              expanded: false,
+            };
             queuedIds.push(id);
             FloatLog.append("batch", srv.name + " — queued" + (jobId ? " job " + jobId : ""), "local");
           } catch (err) {
             fail++;
             var msg = err && err.message ? err.message : String(err);
-            st.rowStatus[id] = { busy: false, msg: "failed", ok: false };
+            st.rowStatus[id] = {
+              busy: false,
+              msg: msg.split("\n")[0],
+              fullError: msg,
+              jobId: "",
+              jobType: label,
+              ok: false,
+              expanded: true,
+            };
             FloatLog.append("batch", srv.name + " — queue failed: " + msg, "error");
           } finally {
             done++;
@@ -2180,46 +2272,83 @@
             var rf = st.raidFamily[sid] || "";
             var hw = srv.hardware;
             var checked = st.selectedIds.has(sid);
-            var labelsCell = (srv.labels && srv.labels.length)
-              ? '<span class="label-chip-row">' + srv.labels.map(function (l) {
+            var labelsHTMLRow = (srv.labels && srv.labels.length)
+              ? '<div class="srv-labels label-chip-row">' + srv.labels.map(function (l) {
                   return '<span class="badge badge-label' + (l === "installed" ? " badge-installed" : "") + '">' + esc(l) + "</span>";
-                }).join("") + "</span>"
-              : '<span class="muted">—</span>';
-            var hwCells = hw
-              ? '<td class="hw-cell" title="' + esc(hw.cpu_summary || "") + '">' + (hw.cpu_summary ? '<span class="badge badge-hw">' + esc(hw.cpu_summary) + "</span>" : '<span class="muted">—</span>') + "</td>" +
-                '<td class="hw-cell">' + (hw.ram_summary ? '<span class="badge badge-hw">' + esc(hw.ram_summary) + "</span>" : '<span class="muted">—</span>') + "</td>" +
-                '<td class="hw-cell" title="' + esc(hw.storage_summary || "") + '">' +
-                  ((hw.storage && hw.storage.length) ? '<span class="label-chip-row hw-chip-row">' + hw.storage.map(function (b) { return '<span class="badge badge-hw">' + esc(b.key) + "×" + b.count + "</span>"; }).join("") + "</span>" : '<span class="muted">—</span>') +
-                "</td>" +
-                '<td class="hw-cell">' + (hw.nic_count ? '<span class="badge badge-hw">×' + hw.nic_count + "</span>" : '<span class="muted">—</span>') + "</td>" +
-                '<td class="hw-cell" title="' + esc(hw.gpu_summary || "") + '">' + (hw.has_gpu ? '<span class="badge badge-hw">' + esc(hw.gpu_summary) + "</span>" : '<span class="muted">—</span>') + "</td>" +
-                '<td class="hw-cell">' + (hw.psu_count ? '<span class="badge badge-hw">×' + hw.psu_count + "</span>" : '<span class="muted">—</span>') + "</td>"
-              : '<td class="hw-cell muted" title="Run Inventory to fill hardware facts">—</td><td class="hw-cell muted">—</td><td class="hw-cell muted">—</td><td class="hw-cell muted">—</td><td class="hw-cell muted">—</td><td class="hw-cell muted">—</td>';
-            var statusCell = (srv.status === "declared" ? '<span class="badge badge-declared">declared</span>' : '<span class="badge badge-bound">bound</span>') +
-              (srv.source === "import" ? '<span class="muted"> · csv</span>' : srv.source === "netbox" ? '<span class="muted"> · netbox</span>' : "");
+                }).join("") + "</div>"
+              : "";
+            var subBits = [];
+            if (srv.chassis_id) subBits.push('<span>chassis <code>' + esc(srv.chassis_id) + "</code></span>");
+            if (srv.username) subBits.push("<span>user " + esc(srv.username) + "</span>");
+            var subHTML = subBits.length ? ('<div class="srv-sub">' + subBits.join("") + "</div>") : "";
+
+            var statusBadge = (srv.status === "declared"
+              ? '<span class="badge badge-declared">declared</span>'
+              : '<span class="badge badge-bound">bound</span>') +
+              (srv.source === "import" ? '<span class="srv-source">· csv</span>' : srv.source === "netbox" ? '<span class="srv-source">· netbox</span>' : "");
+
+            var hwLine1 = [];
+            var hwLine2 = [];
+            if (hw) {
+              if (hw.cpu_summary) hwLine1.push('<span class="badge badge-hw" title="' + esc(hw.cpu_summary) + '">' + esc(hw.cpu_summary) + "</span>");
+              if (hw.ram_summary) hwLine1.push('<span class="badge badge-hw">' + esc(hw.ram_summary) + "</span>");
+              if (hw.storage && hw.storage.length) {
+                hw.storage.forEach(function (b) {
+                  hwLine2.push('<span class="badge badge-hw" title="' + esc(hw.storage_summary || "") + '">' + esc(b.key) + "×" + b.count + "</span>");
+                });
+              }
+              if (hw.nic_count) hwLine2.push('<span class="badge badge-hw">NIC×' + hw.nic_count + "</span>");
+              if (hw.has_gpu && hw.gpu_summary) hwLine2.push('<span class="badge badge-hw" title="' + esc(hw.gpu_summary) + '">' + esc(hw.gpu_summary) + "</span>");
+              if (hw.psu_count) hwLine2.push('<span class="badge badge-hw">PSU×' + hw.psu_count + "</span>");
+            }
+            var raidSpan = '<span class="raid-cell">' + (rf ? '<span class="badge badge-raid">' + esc(rf) + "</span>" : "") + "</span>";
+            var hwHTML;
+            if (!hwLine1.length && !hwLine2.length && !rf) {
+              hwHTML = '<div class="srv-hw"><span class="muted" title="Run Inventory to fill hardware facts">—</span>' + raidSpan + "</div>";
+            } else {
+              hwHTML =
+                '<div class="srv-hw">' +
+                  (hwLine1.length ? '<div class="srv-hw-row">' + hwLine1.join("") + "</div>" : "") +
+                  '<div class="srv-hw-row">' + hwLine2.join("") + raidSpan + "</div>" +
+                "</div>";
+            }
+
+            var netHTML =
+              '<div class="srv-net">' +
+                '<span class="srv-net-k">Data</span><span class="srv-net-v data-ip-cell" title="Live Data DHCP lease — SSH / RAID / deploy target">' +
+                  (dip ? '<code class="data-ip">' + esc(dip) + "</code>" : '<span class="muted">—</span>') +
+                "</span>" +
+                '<span class="srv-net-k">BMC</span><span class="srv-net-v">' +
+                  (srv.endpoint ? "<code>" + esc(srv.endpoint) + "</code>" : '<span class="muted">pending</span>') +
+                "</span>" +
+                (srv.mac ? ('<span class="srv-net-k">MAC</span><span class="srv-net-v"><code>' + esc(srv.mac) + "</code></span>") : "") +
+              "</div>";
+
             return (
               '<tr data-server-id="' + sid + '" data-server-name="' + esc(srv.name) + '" data-status="' + esc(srv.status) + '" data-raid="' + esc(rf) + '">' +
                 '<td class="col-num muted">' + (idx + 1) + "</td>" +
                 '<td class="col-check"><input type="checkbox" class="batch-check" value="' + sid + '"' + (checked ? " checked" : "") + ' title="Select for batch actions"></td>' +
-                '<td><span class="row-status" hidden aria-hidden="true"><svg class="row-spinner" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle class="busy-track" cx="12" cy="12" r="9" fill="none" stroke-width="2.5"/><circle class="busy-arc row-arc" cx="12" cy="12" r="9" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="40 56"/></svg></span>' +
-                  '<a href="/servers/' + sid + '" data-copper-nav>' + esc(srv.name) + '</a> <span class="row-msg muted" hidden></span></td>' +
-                '<td class="labels-cell">' + labelsCell + "</td>" +
-                hwCells +
-                "<td>" + statusCell + "</td>" +
-                '<td class="data-ip-cell" title="Live Data DHCP lease — SSH / RAID / deploy target">' + (dip ? '<code class="data-ip">' + esc(dip) + "</code>" : '<span class="muted">—</span>') + "</td>" +
-                '<td class="raid-cell">' + (rf ? '<span class="badge badge-raid">' + esc(rf) + "</span>" : '<span class="muted">—</span>') + "</td>" +
-                "<td>" + (srv.chassis_id ? "<code>" + esc(srv.chassis_id) + "</code>" : '<span class="muted">—</span>') + "</td>" +
-                "<td>" + (srv.endpoint ? "<code>" + esc(srv.endpoint) + "</code>" : '<span class="muted">pending</span>') + "</td>" +
-                "<td>" + (srv.mac ? "<code>" + esc(srv.mac) + "</code>" : '<span class="muted">—</span>') + "</td>" +
-                "<td>" + esc(srv.username) + "</td>" +
-                '<td class="actions">' +
+                '<td class="col-server">' +
+                  '<div class="srv-head">' +
+                    '<span class="row-status" hidden aria-hidden="true"><svg class="row-spinner" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle class="busy-track" cx="12" cy="12" r="9" fill="none" stroke-width="2.5"/><circle class="busy-arc row-arc" cx="12" cy="12" r="9" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="40 56"/></svg></span>' +
+                    '<a class="srv-name" href="/servers/' + sid + '" data-copper-nav>' + esc(srv.name) + "</a>" +
+                    statusBadge +
+                  "</div>" +
+                  subHTML +
+                  labelsHTMLRow +
+                  '<div class="srv-status-slot" hidden></div>' +
+                "</td>" +
+                '<td class="col-network">' + netHTML + "</td>" +
+                '<td class="col-hardware">' + hwHTML + "</td>" +
+                '<td class="col-actions"><div class="srv-actions">' +
                   '<a href="/servers/' + sid + '" data-copper-nav>Open</a>' +
                   '<a href="/servers/' + sid + '/storage" data-copper-nav>Storage</a>' +
                   '<a href="/servers/' + sid + '/softraid" data-copper-nav>Soft RAID</a>' +
                   '<a href="/servers/' + sid + '/deploy" data-copper-nav>Deploy</a>' +
                   '<button type="button" class="linkish row-delete-btn" data-id="' + sid + '" data-name="' + esc(srv.name) + '">Delete</button>' +
-                "</td>" +
-              "</tr>"
+                "</div></td>" +
+              "</tr>" +
+              '<tr class="srv-error-row" data-error-for="' + sid + '" hidden><td colspan="6"></td></tr>'
             );
           }).join("");
 
@@ -2231,6 +2360,11 @@
                 '<button type="button" class="btn ghost" id="batch-select-bound">Bound only</button>' +
                 '<button type="button" class="btn ghost" id="batch-select-declared">Declared only</button>' +
                 '<span class="muted" id="batch-count">0 selected</span>' +
+                '<span class="batch-errors-wrap" id="batch-errors-wrap" hidden>' +
+                  '<span class="batch-errors-badge" id="batch-errors-badge"></span>' +
+                  '<button type="button" class="btn ghost btn-sm" id="batch-toggle-errors">Collapse errors</button>' +
+                  '<button type="button" class="btn ghost btn-sm" id="batch-clear-errors">Clear errors</button>' +
+                "</span>" +
                 '<span class="muted" id="batch-runtime-hint">' + (st.runtimeHint || '<a href="/settings" data-copper-nav>Settings</a>') + "</span>" +
               "</div>" +
               '<div class="batch-actions">' +
@@ -2262,7 +2396,7 @@
               '<button type="button" class="btn" id="batch-labels-run">Apply to selected</button>' +
             "</div>" +
             '<div class="table-wrap"><table id="servers-table"><thead><tr>' +
-              '<th class="col-num">#</th><th class="col-check"></th><th>Name</th><th>Labels</th><th>CPU</th><th>RAM</th><th>Storage</th><th>NICs</th><th>GPU</th><th>PSU</th><th>Status</th><th>Data IP</th><th>RAID</th><th>Chassis</th><th>Redfish endpoint</th><th>BMC MAC</th><th>User</th><th></th>' +
+              '<th class="col-num">#</th><th class="col-check"></th><th>Server</th><th>Network</th><th>Hardware</th><th>Actions</th>' +
             "</tr></thead><tbody>" + rows + "</tbody></table></div>" +
             '<div id="batch-mount-panel" class="panel stack batch-mount-panel"' + (st.mountPanelOpen ? "" : " hidden") + ">" +
               '<div class="row"><h2>Batch Mount &amp; boot</h2><button type="button" class="btn ghost" id="batch-mount-cancel">Cancel</button></div>' +
@@ -2285,6 +2419,8 @@
             "</div>";
         }
 
+        var hwActiveCount = countActiveHWFilters(f);
+        var hwOpen = st.hwFilterOpen || hwActiveCount > 0;
         container.innerHTML =
           '<section id="servers-page">' +
             '<div class="row">' +
@@ -2302,23 +2438,28 @@
                 '<option value="bound"' + (f.status === "bound" ? " selected" : "") + ">Bound</option>" +
                 '<option value="declared"' + (f.status === "declared" ? " selected" : "") + ">Declared</option>" +
               "</select></label>" +
-              labelsHTML +
-              '<fieldset class="filter-hardware"><legend>Hardware <span class="muted">(from inventory · AND)</span></legend><div class="filter-hw-grid">' +
-                '<label>CPU type<input type="text" name="cpu" value="' + esc(f.cpu) + '" placeholder="Xeon, EPYC…" autocomplete="off"></label>' +
-                '<label>Min CPUs<input type="number" name="cpu_min" min="0" value="' + esc(f.cpu_min) + '" placeholder="e.g. 2"></label>' +
-                '<label>Min RAM (GiB)<input type="number" name="ram_min" min="0" value="' + esc(f.ram_min) + '" placeholder="e.g. 128"></label>' +
-                '<label>Max RAM (GiB)<input type="number" name="ram_max" min="0" value="' + esc(f.ram_max) + '"></label>' +
-                '<label>GPU<select name="gpu"><option value=""' + (f.gpu === "" ? " selected" : "") + '>Any</option><option value="any"' + (/^(any|yes|1)$/i.test(f.gpu) ? " selected" : "") + '>Has GPU</option><option value="none"' + (/^(none|no|0)$/i.test(f.gpu) ? " selected" : "") + ">No GPU</option></select></label>" +
-                '<label>GPU type<input type="text" name="gpu_type" value="' + esc(f.gpu_type) + '" placeholder="A100, H100…" autocomplete="off"></label>' +
-                '<label>Min NICs<input type="number" name="nic_min" min="0" value="' + esc(f.nic_min) + '"></label>' +
-                '<label>Min PSUs<input type="number" name="psu_min" min="0" value="' + esc(f.psu_min) + '"></label>' +
-                '<label>Min HDDs<input type="number" name="hdd_min" min="0" value="' + esc(f.hdd_min) + '"></label>' +
-                '<label>Min NVMe<input type="number" name="nvme_min" min="0" value="' + esc(f.nvme_min) + '"></label>' +
-                '<label>Min SSDs<input type="number" name="ssd_min" min="0" value="' + esc(f.ssd_min) + '" placeholder="any SSD/NVMe"></label>' +
-              "</div></fieldset>" +
               '<div class="filter-actions"><button type="submit" class="btn">Filter</button>' +
                 (active ? '<button type="button" class="btn ghost" id="btn-clear-filters">Clear</button>' : "") +
               "</div>" +
+              labelsHTML +
+              '<details class="filter-hw-details" id="filter-hw-details"' + (hwOpen ? " open" : "") + ">" +
+                '<summary class="filter-hw-summary">Hardware filters <span class="muted">(from inventory · AND)</span>' +
+                  (hwActiveCount > 0 ? '<span class="filter-hw-count">' + hwActiveCount + " active</span>" : "") +
+                "</summary>" +
+                '<div class="filter-hw-grid">' +
+                  '<label>CPU type<input type="text" name="cpu" value="' + esc(f.cpu) + '" placeholder="Xeon, EPYC…" autocomplete="off"></label>' +
+                  '<label>Min CPUs<input type="number" name="cpu_min" min="0" value="' + esc(f.cpu_min) + '" placeholder="e.g. 2"></label>' +
+                  '<label>Min RAM (GiB)<input type="number" name="ram_min" min="0" value="' + esc(f.ram_min) + '" placeholder="e.g. 128"></label>' +
+                  '<label>Max RAM (GiB)<input type="number" name="ram_max" min="0" value="' + esc(f.ram_max) + '"></label>' +
+                  '<label>GPU<select name="gpu"><option value=""' + (f.gpu === "" ? " selected" : "") + '>Any</option><option value="any"' + (/^(any|yes|1)$/i.test(f.gpu) ? " selected" : "") + '>Has GPU</option><option value="none"' + (/^(none|no|0)$/i.test(f.gpu) ? " selected" : "") + ">No GPU</option></select></label>" +
+                  '<label>GPU type<input type="text" name="gpu_type" value="' + esc(f.gpu_type) + '" placeholder="A100, H100…" autocomplete="off"></label>' +
+                  '<label>Min NICs<input type="number" name="nic_min" min="0" value="' + esc(f.nic_min) + '"></label>' +
+                  '<label>Min PSUs<input type="number" name="psu_min" min="0" value="' + esc(f.psu_min) + '"></label>' +
+                  '<label>Min HDDs<input type="number" name="hdd_min" min="0" value="' + esc(f.hdd_min) + '"></label>' +
+                  '<label>Min NVMe<input type="number" name="nvme_min" min="0" value="' + esc(f.nvme_min) + '"></label>' +
+                  '<label>Min SSDs<input type="number" name="ssd_min" min="0" value="' + esc(f.ssd_min) + '" placeholder="any SSD/NVMe"></label>' +
+                "</div>" +
+              "</details>" +
             "</form>" +
             tableHTML +
           "</section>";
@@ -2384,6 +2525,9 @@
           });
         }
 
+        var hwDet = $("filter-hw-details");
+        if (hwDet) hwDet.addEventListener("toggle", function () { st.hwFilterOpen = !!hwDet.open; });
+
         var tbl = $("servers-table");
         if (!tbl) return;
 
@@ -2396,6 +2540,24 @@
         });
 
         tbl.addEventListener("click", async function (ev) {
+          var toggleErr = ev.target && ev.target.closest && ev.target.closest(".srv-error-toggle");
+          if (toggleErr) {
+            var tid = toggleErr.getAttribute("data-id");
+            if (tid && st.rowStatus[tid]) {
+              st.rowStatus[tid].expanded = st.rowStatus[tid].expanded === false ? true : false;
+              paintBusyRows();
+            }
+            return;
+          }
+          var dismissErr = ev.target && ev.target.closest && ev.target.closest(".srv-error-dismiss");
+          if (dismissErr) {
+            var did = dismissErr.getAttribute("data-id");
+            if (did) {
+              delete st.rowStatus[did];
+              paintBusyRows();
+            }
+            return;
+          }
           var del = ev.target && ev.target.closest && ev.target.closest(".row-delete-btn");
           if (!del) return;
           var id = del.getAttribute("data-id");
@@ -2409,6 +2571,26 @@
           } catch (err) {
             Store.setBanner("", err.message || String(err));
           }
+        });
+
+        var toggleAllErrBtn = $("batch-toggle-errors");
+        if (toggleAllErrBtn) toggleAllErrBtn.addEventListener("click", function () {
+          var anyOpen = Object.keys(st.rowStatus).some(function (k) {
+            var r = st.rowStatus[k];
+            return r && r.ok === false && r.expanded !== false;
+          });
+          Object.keys(st.rowStatus).forEach(function (k) {
+            var r = st.rowStatus[k];
+            if (r && r.ok === false) r.expanded = !anyOpen;
+          });
+          paintBusyRows();
+        });
+        var clearAllErrBtn = $("batch-clear-errors");
+        if (clearAllErrBtn) clearAllErrBtn.addEventListener("click", function () {
+          Object.keys(st.rowStatus).forEach(function (k) {
+            if (st.rowStatus[k] && st.rowStatus[k].ok === false) delete st.rowStatus[k];
+          });
+          paintBusyRows();
         });
 
         var selAll = $("batch-select-all");
@@ -2666,7 +2848,7 @@
               var fam = st.raidFamily[String(srv.id)] || "";
               row.setAttribute("data-raid", fam);
               var rc = row.querySelector(".raid-cell");
-              if (rc) rc.innerHTML = fam ? ('<span class="badge badge-raid">' + esc(fam) + "</span>") : '<span class="muted">—</span>';
+              if (rc) rc.innerHTML = fam ? ('<span class="badge badge-raid">' + esc(fam) + "</span>") : "";
             });
           }
           return;
@@ -3428,6 +3610,7 @@
         st.key = key;
         st.ids = reqIds.slice();
         st.meta = [];
+        st.slot = null;
         st.cfg = null;
         st.batchCompatible = reqIds.length <= 1;
         st.batchBlockedReason = "";
@@ -3707,10 +3890,20 @@
       }
 
       function previewStorcliLines(tool, args) {
-        var joined = args.join(" "), slot = 0;
+        var joined = args.join(" "), slot = 0, allCtrls = /^ctrl all\b/.test(joined);
         args.forEach(function (a) { if (/^slot=/.test(a)) slot = +a.slice(5) || 0; });
-        if (/\bforeign delete\b/.test(joined)) return [tool + " /c" + slot + "/fall del"];
-        if (/\bexpose free\b/.test(joined)) return ["# planner: every UGood/UBad → JBOD (ctrl jbod/autoconfig/personality as needed)", tool + " /c" + slot + "/e?/s? set jbod"];
+        var cSel = allCtrls ? "/c<each>" : ("/c" + slot);
+        if (/\bforeign delete\b/.test(joined)) return [tool + " " + cSel + "/fall del"];
+        if (/\bexpose free\b/.test(joined)) return [
+          allCtrls ? "# planner: iterate every controller → UGood/UBad to JBOD" : "# planner: every UGood/UBad → JBOD (ctrl jbod/autoconfig/personality as needed)",
+          tool + " " + cSel + "/e?/s? set jbod",
+        ];
+        if (/\brevert jbod\b/.test(joined)) return [
+          allCtrls ? "# iterate every discovered controller: disable autoconfig + revert all JBOD → UGood + verify" : "# disable autoconfig + revert all JBOD drives → UGood + verify",
+          tool + " " + cSel + " set autoconfig=none",
+          tool + " " + cSel + "/eall/sall set good force  (or per-drive when VDs exist)",
+          tool + " " + cSel + "/eall/sall show",
+        ];
         if (/\bset good\b/.test(joined)) {
           var pd = ""; for (var i = 0; i < args.length; i++) if (args[i] === "pd" && args[i + 1]) { pd = args[i + 1]; break; }
           return ["# planner → UGood (foreign clear / set good as needed)"].concat(previewDriveCmds(tool, slot, pd, "set good force"));
@@ -3786,7 +3979,8 @@
 
       async function fetchConfig(id) {
         var label = nameFor(id);
-        var j = await api("GET", "/api/servers/" + id + "/storage/config");
+        var url = "/api/servers/" + id + "/storage/config" + (st.slot != null ? ("?slot=" + encodeURIComponent(String(st.slot))) : "");
+        var j = await api("GET", url);
         if (j.job_id) {
           FloatLog.append("storage", label + " — storage.config job " + j.job_id.slice(0, 8) + "…", "local");
           FloatLog.setStatus("waiting for storage.config · " + label, false);
@@ -4165,10 +4359,21 @@
 
         var hint = $("createHint"); hint.className = "hint";
         var mega = isMegaRAID();
+        var multiCtrl = !!(st.cfg && st.cfg.controllers && st.cfg.controllers.length > 1);
+        var cSum = roleSummary();
         if ($("megaPrepRow")) $("megaPrepRow").hidden = !mega;
         if ($("setGoodBtn")) $("setGoodBtn").disabled = !n || (batchMode() && !st.batchCompatible);
         if ($("setJbodBtn")) $("setJbodBtn").disabled = !n || (batchMode() && !st.batchCompatible);
         if ($("exposeFreeBtn")) $("exposeFreeBtn").disabled = batchMode() && !st.batchCompatible;
+        if ($("revertJbodBtn")) $("revertJbodBtn").disabled = (batchMode() && !st.batchCompatible) || (!cSum.jbod && !multiCtrl);
+        if ($("revertAllCtrlJbodBtn")) {
+          $("revertAllCtrlJbodBtn").hidden = !multiCtrl;
+          $("revertAllCtrlJbodBtn").disabled = batchMode() && !st.batchCompatible;
+        }
+        if ($("exposeAllCtrlFreeBtn")) {
+          $("exposeAllCtrlFreeBtn").hidden = !multiCtrl;
+          $("exposeAllCtrlFreeBtn").disabled = batchMode() && !st.batchCompatible;
+        }
         if ($("foreignDelBtn")) $("foreignDelBtn").disabled = batchMode() && !st.batchCompatible;
         $("blinkBtn").disabled = !n;
 
@@ -4213,7 +4418,7 @@
         if (batchMode() && st.batchCompatible) msg += " Batch: same command on " + st.ids.length + " servers.";
         if (batchMode() && !st.batchCompatible) {
           hint.classList.add("warn"); $("createBtn").disabled = true; $("blinkBtn").disabled = true;
-          ["setGoodBtn", "setJbodBtn", "exposeFreeBtn", "foreignDelBtn"].forEach(function (bid) { if ($(bid)) $(bid).disabled = true; });
+          ["setGoodBtn", "setJbodBtn", "exposeFreeBtn", "revertJbodBtn", "revertAllCtrlJbodBtn", "exposeAllCtrlFreeBtn", "foreignDelBtn"].forEach(function (bid) { if ($(bid)) $(bid).disabled = true; });
           msg = st.batchBlockedReason || "Batch blocked.";
         }
         hint.textContent = msg;
@@ -4237,6 +4442,28 @@
         $("ctlLine").innerHTML = "<b>" + esc(st.cfg.model || "?") + "</b> · " + esc(st.cfg.family || "?") +
           (hba ? ' · <b style="color:#9a7b12">HBA (no hardware RAID)</b>' : "") +
           " · slot " + st.cfg.slot + ", sn " + esc(st.cfg.serial || "—") + ", " + esc(st.cfg.status || "");
+        var tabsEl = $("ctrlTabs");
+        if (tabsEl) {
+          var ctrls = (st.cfg && st.cfg.controllers) || [];
+          if (ctrls.length > 1) {
+            tabsEl.hidden = false;
+            tabsEl.innerHTML = '<span class="ctrl-tabs-label">Controllers:</span>' + ctrls.map(function (c) {
+              var on = Number(c.slot) === Number(st.cfg.slot);
+              return '<button type="button" class="ctrl-tab' + (on ? " on" : "") + '" data-ctrl-slot="' + esc(String(c.slot)) + '">Slot ' + esc(String(c.slot)) + (c.model ? (" · " + esc(c.model)) : "") + "</button>";
+            }).join("");
+            tabsEl.querySelectorAll("[data-ctrl-slot]").forEach(function (btn) {
+              btn.addEventListener("click", function () {
+                var nextSlot = Number(btn.getAttribute("data-ctrl-slot"));
+                if (st.running || nextSlot === Number(st.cfg.slot)) return;
+                st.slot = nextSlot;
+                reload({ busy: "Loading controller slot " + nextSlot + "…" });
+              });
+            });
+          } else {
+            tabsEl.hidden = true;
+            tabsEl.innerHTML = "";
+          }
+        }
         $("modeLine").textContent = "Controller mode: " + (st.cfg.mode || "—") + (hba ? " · HBA-only adapter" : "");
         if (nag) {
           if (hba) {
@@ -4324,6 +4551,7 @@
         '<div class="storage-page" id="storage-page">' +
           '<header><h1>Copper storage</h1><span class="ctl" id="ctlLine">Loading controller…</span><div class="conn"><a class="btn sm" href="/" data-copper-nav>← Servers</a><span class="pill live">live OS via SSH</span></div></header>' +
           '<p class="targets" id="targetsLine"></p>' +
+          '<div class="ctrl-tabs" id="ctrlTabs" hidden></div>' +
           '<p class="error storage-banner" id="installedCaution" hidden></p>' +
           '<p class="hba-nag" id="hbaOnlyNag" hidden role="status"></p>' +
           '<p id="copper-page-busy" class="flash storage-banner" hidden></p>' +
@@ -4347,8 +4575,11 @@
                 '<div class="btnrow" id="megaPrepRow" hidden style="margin-top:10px">' +
                   '<button class="btn" id="foreignDelBtn" type="button">Clear foreign config</button>' +
                   '<button class="btn" id="setGoodBtn" type="button">Mark selected UGood</button>' +
+                  '<button class="btn" id="revertJbodBtn" type="button">Revert all JBOD → UGood</button>' +
                   '<button class="btn" id="setJbodBtn" type="button">Expose selected as JBOD</button>' +
                   '<button class="btn" id="exposeFreeBtn" type="button">Expose all free as JBOD</button>' +
+                  '<button class="btn" id="revertAllCtrlJbodBtn" type="button" hidden>Revert JBOD (all controllers)</button>' +
+                  '<button class="btn" id="exposeAllCtrlFreeBtn" type="button" hidden>Expose free (all controllers)</button>' +
                 "</div>" +
                 '<div class="hint" id="createHint"></div>' +
               "</div>" +
@@ -4405,11 +4636,38 @@
       });
       $("exposeFreeBtn").addEventListener("click", async function () {
         var args = ["ctrl", "slot=" + st.cfg.slot, "expose", "free"];
-        if (!(await confirmLayoutChange("Expose all free drives as JBOD?", "Every UGood/UBad drive on the controller becomes JBOD. VD members and hot spares are left alone.", previewCmd(args)))) return;
+        if (!(await confirmLayoutChange("Expose all free drives as JBOD?", "Every UGood/UBad drive on controller slot " + st.cfg.slot + " becomes JBOD. VD members and hot spares are left alone.", previewCmd(args)))) return;
         await withRun("exposing free drives as JBOD…", async function () {
           var r = await runCmd(args);
           if (r.ok) await reload({ silent: true, okMsg: "Free drives exposed as JBOD" });
           else { await reload({ silent: true }); notify("Expose free reported an error — see log (bay view refreshed)", true); }
+        });
+      });
+      $("revertJbodBtn").addEventListener("click", async function () {
+        var args = ["ctrl", "slot=" + st.cfg.slot, "revert", "jbod"];
+        if (!(await confirmLayoutChange("Revert all JBOD drives to UGood?", "Disables autoconfig (autoconfig=none) and runs set good force on every JBOD drive on controller slot " + st.cfg.slot + " (VD members and hot spares are untouched). Converted disks will disappear from Linux until placed in a VD.", previewCmd(args)))) return;
+        await withRun("reverting JBOD drives to UGood…", async function () {
+          var r = await runCmd(args);
+          if (r.ok) await reload({ silent: true, okMsg: "All JBOD drives on slot " + st.cfg.slot + " reverted to UGood" });
+          else { await reload({ silent: true }); notify("Revert JBOD reported an error — see log (bay view refreshed)", true); }
+        });
+      });
+      $("revertAllCtrlJbodBtn").addEventListener("click", async function () {
+        var args = ["ctrl", "all", "revert", "jbod"];
+        if (!(await confirmLayoutChange("Revert JBOD → UGood on ALL controllers?", "Iterates every discovered MegaRAID controller on the server, disables autoconfig (autoconfig=none), converts every JBOD drive to UGood with set good force, and verifies each controller (VD members and hot spares stay untouched).", previewCmd(args)))) return;
+        await withRun("reverting JBOD drives across all controllers…", async function () {
+          var r = await runCmd(args);
+          if (r.ok) await reload({ silent: true, okMsg: "All JBOD drives reverted to UGood across all controllers" });
+          else { await reload({ silent: true }); notify("Revert JBOD (all controllers) reported an error — see log (bay view refreshed)", true); }
+        });
+      });
+      $("exposeAllCtrlFreeBtn").addEventListener("click", async function () {
+        var args = ["ctrl", "all", "expose", "free"];
+        if (!(await confirmLayoutChange("Expose free drives as JBOD on ALL controllers?", "Iterates every discovered MegaRAID controller on the server and exposes every UGood/UBad drive as JBOD (VD members and hot spares stay untouched).", previewCmd(args)))) return;
+        await withRun("exposing free drives across all controllers…", async function () {
+          var r = await runCmd(args);
+          if (r.ok) await reload({ silent: true, okMsg: "Free drives exposed as JBOD across all controllers" });
+          else { await reload({ silent: true }); notify("Expose free (all controllers) reported an error — see log (bay view refreshed)", true); }
         });
       });
       $("refreshBtn").addEventListener("click", function () { reload({ busy: "Reloading storage config…" }); });
@@ -6830,6 +7088,15 @@
       }
       if (!keepBanner) Store.clearBanner();
       Store.state.ui.routeName = matched.name;
+      var mainEl = $("app-main");
+      if (mainEl) {
+        mainEl.classList.toggle("is-wide-servers", matched.view === ServersView);
+        mainEl.classList.toggle(
+          "is-wide",
+          matched.view === StorageView || matched.view === SoftRAIDView || matched.view === DeployView ||
+          matched.view === JobsView || matched.view === DataDHCPView || matched.view === ImportView
+        );
+      }
       Store.emit("ui");
 
       var viewRoot = $("app-view");

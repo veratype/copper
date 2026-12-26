@@ -45,6 +45,10 @@ type provisionJobPayload struct {
 	Reboot        bool             `json:"reboot"`
 }
 
+type storageConfigPayload struct {
+	Slot *int `json:"slot,omitempty"`
+}
+
 type storageExecPayload struct {
 	Args []string `json:"args"`
 }
@@ -235,8 +239,8 @@ func (s *Server) handleJobStorageDetect(ctx context.Context, job *jobs.Job, prog
 	}
 	result := map[string]any{
 		"ok": d.OK, "family": d.Family, "tool": d.Tool, "model": d.Model,
-		"slot": d.Slot, "data_ip": d.DataIP, "error": d.Error, "detail": d.Detail,
-		"detected_at": d.DetectedAt,
+		"slot": d.Slot, "controllers": d.Controllers, "data_ip": d.DataIP,
+		"error": d.Error, "detail": d.Detail, "detected_at": d.DetectedAt,
 	}
 	s.jobs.SetResult(job.ID, result)
 	if !d.OK || d.Family == storage.FamilyUnknown {
@@ -259,7 +263,16 @@ func (s *Server) handleJobStorageConfig(ctx context.Context, job *jobs.Job, prog
 	if err != nil {
 		return err
 	}
-	progress("config", "reading controller config")
+	if len(job.Payload) > 0 {
+		var p storageConfigPayload
+		if json.Unmarshal(job.Payload, &p) == nil && p.Slot != nil && *p.Slot >= 0 {
+			det.Slot = *p.Slot
+			if overrideDrv, rerr := storage.ResolveDriver(det); rerr == nil {
+				drv = overrideDrv
+			}
+		}
+	}
+	progress("config", fmt.Sprintf("reading controller slot %d config", det.Slot))
 	cfg, err := drv.Config(ctx, host)
 	if err != nil {
 		return err

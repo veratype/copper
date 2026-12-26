@@ -652,14 +652,16 @@ func (s *Server) handleAPIStorageMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type srvMeta struct {
-		ID     int64    `json:"id"`
-		Name   string   `json:"name"`
-		Family string   `json:"family"`
-		Tool   string   `json:"tool"`
-		Model  string   `json:"model"`
-		DataIP string   `json:"data_ip"`
-		OK     bool     `json:"ok"`
-		Labels []string `json:"labels,omitempty"`
+		ID          int64                        `json:"id"`
+		Name        string                       `json:"name"`
+		Family      string                       `json:"family"`
+		Tool        string                       `json:"tool"`
+		Model       string                       `json:"model"`
+		Slot        int                          `json:"slot"`
+		Controllers []storage.DetectedController `json:"controllers,omitempty"`
+		DataIP      string                       `json:"data_ip"`
+		OK          bool                         `json:"ok"`
+		Labels      []string                     `json:"labels,omitempty"`
 	}
 	metas := make([]srvMeta, 0, len(ids))
 	for _, id := range ids {
@@ -675,7 +677,7 @@ func (s *Server) handleAPIStorageMeta(w http.ResponseWriter, r *http.Request) {
 		}
 		metas = append(metas, srvMeta{
 			ID: srv.ID, Name: srv.Name, Family: string(d.Family), Tool: d.Tool,
-			Model: d.Model, DataIP: ip, Labels: srv.Labels,
+			Model: d.Model, Slot: d.Slot, Controllers: d.Controllers, DataIP: ip, Labels: srv.Labels,
 			OK: d.OK && d.Family != "" && d.Family != storage.FamilyUnknown && d.Family != storage.FamilyNone,
 		})
 	}

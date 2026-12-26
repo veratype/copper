@@ -71,6 +71,8 @@ code { font-family: var(--font-mono); font-size: 0.92em; color: var(--blue-deep)
 .top nav a:hover { color: var(--orange); }
 
 main { max-width: 960px; margin: 0 auto; padding: 2rem 1.25rem 3rem; }
+main.is-wide { max-width: 1200px; }
+main.is-wide-servers { max-width: 1480px; }
 
 h1 {
   margin: 0 0 0.35rem;
@@ -329,6 +331,47 @@ td.actions form { display: inline; }
   padding: 0;
   min-width: 0;
 }
+.filter-hw-details {
+  flex: 1 1 100%;
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  padding-top: 0.55rem;
+}
+.filter-hw-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink-soft);
+  user-select: none;
+  list-style: none;
+}
+.filter-hw-summary::-webkit-details-marker { display: none; }
+.filter-hw-summary::before {
+  content: "▸";
+  display: inline-block;
+  font-size: 0.8em;
+  color: var(--blue);
+  transition: transform 0.15s var(--ease);
+}
+.filter-hw-details[open] > .filter-hw-summary::before {
+  transform: rotate(90deg);
+}
+.filter-hw-details[open] > .filter-hw-summary {
+  margin-bottom: 0.55rem;
+}
+.filter-hw-count {
+  display: inline-block;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: var(--blue-soft);
+  color: var(--blue-deep);
+  border: 1px solid var(--line);
+}
 .filter-hw-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
@@ -357,7 +400,7 @@ td.actions form { display: inline; }
   font-size: 0.9rem;
 }
 
-.flash, .error { padding: 0.75rem 1rem; border-radius: 8px; }
+.flash, .error { padding: 0.75rem 1rem; border-radius: 8px; overflow-wrap: anywhere; }
 .flash {
   background: var(--flash);
   color: var(--blue-deep);
@@ -1037,6 +1080,269 @@ body.is-navigating #app-main { opacity: 0.72; transition: opacity 0.15s var(--ea
 #app-banners { display: grid; gap: 0.5rem; margin-bottom: 1rem; }
 #app-banners:empty { display: none; }
 #app-banners .flash, #app-banners .error { margin: 0; }
+#app-banners .error { white-space: pre-wrap; max-height: 12rem; overflow: auto; }
+
+/* Servers table: compact 6-column layout (no horizontal scroll on desktop) + full-width error rows */
+#servers-page .table-wrap {
+  border-radius: 12px;
+}
+#servers-table {
+  width: 100%;
+  table-layout: auto;
+}
+#servers-table th,
+#servers-table td {
+  padding: 0.65rem 0.75rem;
+  vertical-align: top;
+}
+#servers-table th.col-num,
+#servers-table td.col-num {
+  width: 2.2rem;
+  padding-left: 0.6rem;
+  padding-right: 0.4rem;
+}
+#servers-table th.col-check,
+#servers-table td.col-check {
+  width: 2.2rem;
+  padding-left: 0.35rem;
+  padding-right: 0.35rem;
+}
+#servers-table td.col-server {
+  min-width: 13.5rem;
+}
+.srv-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.45rem;
+}
+.srv-name {
+  font-weight: 700;
+  font-size: 0.96rem;
+  word-break: break-word;
+}
+.srv-source {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.srv-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.6rem;
+  margin-top: 0.2rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.srv-sub code {
+  font-size: 0.78rem;
+  color: var(--ink-soft);
+}
+.srv-labels {
+  margin-top: 0.35rem;
+}
+.srv-status-slot {
+  margin-top: 0.35rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+.srv-status-slot[hidden] { display: none !important; }
+.srv-row-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  padding: 0.16rem 0.5rem;
+  border-radius: 6px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.35;
+  border: 1px solid var(--line);
+  background: var(--blue-soft);
+  color: var(--blue-deep);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.srv-row-pill.is-ok {
+  background: #e4f6ea;
+  border-color: rgba(27, 107, 58, 0.28);
+  color: #1b6b3a;
+}
+button.srv-row-pill.is-error {
+  background: var(--orange-soft);
+  border: 1px solid rgba(212, 73, 15, 0.4);
+  color: var(--danger);
+  cursor: pointer;
+  padding: 0.16rem 0.55rem;
+  font-weight: 700;
+  transform: none;
+}
+button.srv-row-pill.is-error:hover {
+  background: #fde4d7;
+  border-color: var(--danger);
+  transform: none;
+}
+.srv-row-pill-clear {
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  padding: 0 0.25rem;
+  font-size: 0.82rem;
+  line-height: 1;
+  cursor: pointer;
+  transform: none;
+}
+.srv-row-pill-clear:hover {
+  background: transparent;
+  color: var(--ink);
+  transform: none;
+}
+#servers-table td.col-network {
+  min-width: 13.5rem;
+}
+.srv-net {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.18rem 0.5rem;
+  align-items: baseline;
+  font-size: 0.83rem;
+}
+.srv-net-k {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+.srv-net-v {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.srv-net-v code {
+  font-size: 0.8rem;
+}
+#servers-table td.col-hardware {
+  min-width: 14rem;
+}
+.srv-hw {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+.srv-hw-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.35rem;
+  align-items: center;
+}
+.srv-hw-row:not(:has(.badge)) { display: none; }
+.raid-cell:empty { display: none; }
+.srv-hw .badge-hw {
+  max-width: 16rem;
+}
+#servers-table td.col-actions {
+  width: 11rem;
+}
+.srv-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.55rem;
+  align-items: center;
+  font-size: 0.85rem;
+}
+.srv-actions a {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.srv-actions .row-delete-btn {
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+/* Full-width readable horizontal error bar directly beneath a failed server row */
+#servers-table tr.has-error-open td {
+  border-bottom-color: transparent;
+}
+#servers-table tr.srv-error-row td {
+  padding: 0.5rem 0.85rem 0.65rem 3.2rem;
+  background: var(--orange-soft);
+  box-shadow: inset 3px 0 0 var(--danger);
+  border-bottom: 1px solid rgba(212, 73, 15, 0.28);
+}
+.srv-error-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+.srv-error-main {
+  flex: 1 1 24rem;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.6rem;
+}
+.srv-error-tag {
+  display: inline-block;
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 0.14rem 0.45rem;
+  border-radius: 5px;
+  background: var(--danger);
+  color: #fff;
+}
+.srv-error-text {
+  flex: 1 1 16rem;
+  min-width: 0;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 7.5rem;
+  overflow: auto;
+}
+.srv-error-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+.srv-error-acts .btn {
+  padding: 0.22rem 0.55rem;
+  font-size: 0.78rem;
+}
+.batch-errors-wrap {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-left: 0.25rem;
+}
+.batch-errors-wrap[hidden] { display: none !important; }
+.batch-errors-badge {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--danger);
+}
+@media (max-width: 960px) {
+  #servers-table th,
+  #servers-table td {
+    padding: 0.55rem 0.55rem;
+  }
+  #servers-table tr.srv-error-row td {
+    padding-left: 0.85rem;
+  }
+}
 
 /* Host partitions panel (shared by Storage + Soft RAID) */
 .host-parts {
@@ -1250,6 +1556,12 @@ body.is-navigating #app-main { opacity: 0.72; transition: opacity 0.15s var(--ea
 .storage-page .log:empty::before{content:"Every RAID command this page runs is echoed here.";color:#6c757e}
 .storage-page .targets{font-size:13px;color:var(--ink2);margin:0 0 12px}
 .storage-page .targets b{color:var(--ink)}
+.storage-page .ctrl-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 12px}
+.storage-page .ctrl-tabs[hidden]{display:none !important}
+.storage-page .ctrl-tabs-label{font-size:13px;font-weight:600;color:var(--ink2);margin-right:2px}
+.storage-page .ctrl-tab{padding:5px 11px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font-size:13px;font-weight:500;cursor:pointer}
+.storage-page .ctrl-tab:hover{background:var(--panel2)}
+.storage-page .ctrl-tab.on{background:var(--amber);border-color:var(--amber);color:#1c1300;font-weight:700}
 .storage-page .storage-banner{margin:0 0 14px}
 .storage-page .storage-banner[hidden]{display:none !important}
 

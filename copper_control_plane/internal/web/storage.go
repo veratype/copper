@@ -239,9 +239,19 @@ func (s *Server) handleAPIStorageConfig(w http.ResponseWriter, r *http.Request) 
 		s.writeAPIJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	var payload any
+	if rawSlot := strings.TrimSpace(r.URL.Query().Get("slot")); rawSlot != "" {
+		slot, perr := strconv.Atoi(rawSlot)
+		if perr != nil || slot < 0 {
+			s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid slot"})
+			return
+		}
+		payload = storageConfigPayload{Slot: &slot}
+	}
 	job, err := s.enqueueJob(jobs.EnqueueOpts{
 		Type: jobs.TypeStorageConfig, ServerID: srv.ID, ServerName: srv.Name,
 		Timeout: s.actionTimeout("detect"),
+		Payload: payload,
 	})
 	if err != nil {
 		s.writeAPIJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
