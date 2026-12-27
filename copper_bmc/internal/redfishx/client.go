@@ -1409,96 +1409,8 @@ type EjectResult struct {
 	Image       string `json:"image,omitempty"`
 	WasInserted bool   `json:"was_inserted"`
 	Ejected     bool   `json:"ejected"`
-	Method      string `json:"method,omitempty"` // eject-action | patch-inserted-false | already-empty
+	Method      string `json:"method,omitempty"` // eject-action | patch-clear | already-empty | skip-internal
 	Error       string `json:"error,omitempty"`
-}
-
-// EjectAllVirtualMedia ejects every inserted VirtualMedia slot (manager + system).
-// Used after successful OS provision so the next reboot does not re-enter the live ISO
-// via iLO Virtual CD (BootCurrent often shows that device while provisioning).
-func (c *Client) EjectAllVirtualMedia(t Target) (map[string]any, error) {
-	c.logf("info", "virtual-media eject-all start bmc=%s", t.Endpoint)
-
-	api, err := c.connect(t)
-	if err != nil {
-		return nil, fmt.Errorf("redfish connect: %w", err)
-	}
-	defer api.Logout()
-
-	candidates, err := listVirtualMediaCandidates(api, "")
-	if err != nil {
-		c.logf("error", "virtual-media eject-all discovery failed: %v", err)
-		return nil, err
-	}
-
-	results := make([]EjectResult, 0, len(candidates))
-	var failN int
-	for _, cand := range candidates {
-		vm := cand.vm
-		res := EjectResult{
-			ID:          vm.ID,
-			Name:        vm.Name,
-			Source:      cand.source,
-			Image:       vm.Image,
-			WasInserted: derefBool(vm.Inserted),
-		}
-		if !res.WasInserted && strings.TrimSpace(vm.Image) == "" {
-			res.Ejected = true
-			res.Method = "already-empty"
-			results = append(results, res)
-			c.logf("info", "virtual-media eject skip id=%s (already empty)", vm.ID)
-			continue
-		}
-		c.logf("info", "virtual-media eject slot id=%s name=%q source=%s image=%q inserted=%v",
-			vm.ID, vm.Name, cand.source, vm.Image, res.WasInserted)
-
-		vm.DisableEtagMatch(true)
-		if _, ejectErr := vm.EjectMedia(); ejectErr == nil {
-			res.Ejected = true
-			res.Method = "eject-action"
-			c.logf("info", "virtual-media eject ok method=eject-action id=%s", vm.ID)
-		} else {
-			c.logf("warn", "virtual-media eject-action soft-fail id=%s: %s — trying PATCH clear",
-				vm.ID, shortRedfishErr(ejectErr.Error()))
-			patched := false
-			for _, body := range []map[string]any{
-				{"Inserted": false, "Image": nil},
-				{"Inserted": false},
-				{"Image": nil},
-			} {
-				if patchErr := vm.Patch(vm.ODataID, body); patchErr != nil {
-					c.logf("warn", "virtual-media eject PATCH id=%s body=%v: %s",
-						vm.ID, body, shortRedfishErr(patchErr.Error()))
-					continue
-				}
-				res.Ejected = true
-				res.Method = "patch-clear"
-				patched = true
-				c.logf("info", "virtual-media eject ok method=patch-clear id=%s", vm.ID)
-				break
-			}
-			if !patched {
-				res.Error = fmt.Sprintf("could not eject: %s", shortRedfishErr(ejectErr.Error()))
-				failN++
-				c.logf("warn", "virtual-media eject incomplete id=%s — admin can retry or clear in BMC UI", vm.ID)
-			}
-		}
-		results = append(results, res)
-	}
-
-	out := map[string]any{
-		"ejected": results,
-		"ok":      failN == 0,
-	}
-	if failN > 0 {
-		c.logf("warn", "virtual-media eject-all partial bmc=%s cleared=%d failed=%d",
-			t.Endpoint, len(results)-failN, failN)
-		return out, fmt.Errorf(
-			"ejected most slots, but %d still look busy — open BMC virtual media and eject manually if Mount keeps failing",
-			failN)
-	}
-	c.logf("info", "virtual-media eject-all ok bmc=%s slots=%d", t.Endpoint, len(results))
-	return out, nil
 }
 
 func (c *Client) MountBootMedia(t Target, req MountMediaRequest) (map[string]any, error) {
@@ -1792,10 +1704,24 @@ func findVirtualMedia(api *gofish.APIClient, deviceID string) (*schemas.VirtualM
 	return cands[0].vm, cands[0].source, nil
 }
 
-// listVirtualMediaCandidates returns VirtualMedia slots in preference order
-// (free CD/DVD first, then any CD/DVD, then remaining slots).
+// listVirtualMediaCandidates returns unique VirtualMedia slots (deduplicated by
+// ODataID across Managers and Systems) in preference order: free CD/DVD first,
+// then busy CD/DVD, then remaining slots.
 func listVirtualMediaCandidates(api *gofish.APIClient, deviceID string) ([]vmCandidate, error) {
 	var all []vmCandidate
+	seenURI := map[string]bool{}
+	add := func(vm *schemas.VirtualMedia, source string) {
+		if vm == nil {
+			return
+		}
+		if uri := strings.TrimSpace(vm.ODataID); uri != "" {
+			if seenURI[uri] {
+				return
+			}
+			seenURI[uri] = true
+		}
+		all = append(all, vmCandidate{vm: vm, source: source})
+	}
 
 	if managers, err := api.Service.Managers(); err == nil {
 		for _, m := range managers {
@@ -1804,7 +1730,7 @@ func listVirtualMediaCandidates(api *gofish.APIClient, deviceID string) ([]vmCan
 				continue
 			}
 			for _, vm := range vms {
-				all = append(all, vmCandidate{vm: vm, source: "manager:" + m.ID})
+				add(vm, "manager:"+m.ID)
 			}
 		}
 	}
@@ -1815,7 +1741,7 @@ func listVirtualMediaCandidates(api *gofish.APIClient, deviceID string) ([]vmCan
 				continue
 			}
 			for _, vm := range vms {
-				all = append(all, vmCandidate{vm: vm, source: "system:" + s.ID})
+				add(vm, "system:"+s.ID)
 			}
 		}
 	}

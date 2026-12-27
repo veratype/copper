@@ -178,6 +178,8 @@ func summarizeEject(raw json.RawMessage) string {
 		switch {
 		case e.Method == "already-empty":
 			parts = append(parts, label+":empty")
+		case e.Method == "skip-internal":
+			parts = append(parts, label+":internal")
 		case e.Ejected && e.WasInserted:
 			parts = append(parts, label+":ejected("+e.Method+")")
 		case e.Ejected:

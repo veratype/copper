@@ -155,8 +155,10 @@ func (c *Client) ensureVirtualMediaEmpty(vm *schemas.VirtualMedia) {
 	cleared := false
 	for _, body := range []map[string]any{
 		{"Inserted": false, "Image": nil},
+		{"Inserted": false, "Image": ""},
 		{"Inserted": false},
 		{"Image": nil},
+		{"Image": ""},
 	} {
 		if err := vm.Patch(vm.ODataID, body); err != nil {
 			c.logf("warn", "virtual-media PATCH clear on %s body=%s: %s",
