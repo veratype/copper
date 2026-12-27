@@ -267,28 +267,104 @@ td.actions form { display: inline; }
 .label-chip-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.35rem;
+  gap: 0.5rem;
   align-items: center;
 }
-.label-chip {
+.label-chip-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.label-chip,
+button.label-chip,
+.filter-bar label.label-chip {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
   margin: 0;
-  padding: 0.25rem 0.55rem;
+  padding: 0.25rem 0.65rem;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: #fff;
+  color: var(--ink);
   font-size: 0.8rem;
+  font-weight: 500;
   cursor: pointer;
   user-select: none;
+  transform: none;
 }
-.label-chip input { margin: 0; }
+button.label-chip:hover {
+  background: var(--blue-mist);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  transform: none;
+}
+.label-chip input { margin: 0; width: auto; min-width: 0; }
+.label-chip-del {
+  position: absolute;
+  top: -0.35rem;
+  right: -0.35rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.05rem;
+  height: 1.05rem;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  transform: none;
+}
+.label-chip-del:hover,
+.label-chip-del:focus-visible {
+  background: #b42318;
+  border-color: #b42318;
+  color: #fff;
+  transform: none;
+}
 .label-chip.is-on,
+button.label-chip.is-on,
 .label-chip:has(input:checked) {
   background: var(--blue-soft);
   border-color: var(--blue-mid);
   color: var(--blue-deep);
+}
+button.label-chip.is-on:hover {
+  background: #d8e8fa;
+  border-color: var(--blue-mid);
+  color: var(--blue-deep);
+}
+.label-chip.is-not,
+button.label-chip.is-not {
+  background: #fef3f2;
+  border-color: #f04438;
+  color: #b42318;
+}
+button.label-chip.is-not:hover {
+  background: #fee4e2;
+  border-color: #d92d20;
+  color: #b42318;
+}
+.label-chip .chip-op {
+  font-weight: 700;
+  font-size: 0.7rem;
+  letter-spacing: 0.02em;
+}
+.filter-bar label.filter-hw-not {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  align-self: end;
+  padding-bottom: 0.45rem;
+}
+.filter-bar label.filter-hw-not input {
+  width: auto;
+  min-width: 0;
 }
 .labels-cell .label-chip-row { max-width: 16rem; }
 .filter-bar {
@@ -1097,9 +1173,46 @@ body.is-navigating #app-main { opacity: 0.72; transition: opacity 0.15s var(--ea
 }
 #servers-table th.col-num,
 #servers-table td.col-num {
-  width: 2.2rem;
-  padding-left: 0.6rem;
+  width: 2.8rem;
+  padding-left: 0.5rem;
   padding-right: 0.4rem;
+}
+button.col-num-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.2rem;
+  padding: 0.14rem 0.42rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  transform: none;
+  white-space: nowrap;
+}
+button.col-num-filter-btn:hover:not(:disabled) {
+  background: var(--blue-soft);
+  border-color: var(--line-strong);
+  color: var(--blue-deep);
+  transform: none;
+}
+button.col-num-filter-btn.is-active {
+  background: var(--blue-soft);
+  border-color: var(--blue-mid);
+  color: var(--blue-deep);
+}
+button.col-num-filter-btn.is-active:hover {
+  background: #d8e8fa;
+  border-color: var(--blue-mid);
+  color: var(--blue-deep);
+}
+button.col-num-filter-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 #servers-table th.col-check,
 #servers-table td.col-check {

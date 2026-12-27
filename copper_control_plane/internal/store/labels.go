@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -168,10 +169,15 @@ func (s *Store) SetServerLabels(serverID int64, names []string) error {
 		if err != nil {
 			return err
 		}
-		if lid, _ := res.LastInsertId(); lid > 0 {
-			id = lid
-		} else if err := tx.QueryRow(`SELECT id FROM labels WHERE name=? COLLATE NOCASE`, name).Scan(&id); err != nil {
-			return err
+		if n, _ := res.RowsAffected(); n > 0 {
+			if lid, _ := res.LastInsertId(); lid > 0 {
+				id = lid
+			}
+		}
+		if id == 0 {
+			if err := tx.QueryRow(`SELECT id FROM labels WHERE name=? COLLATE NOCASE`, name).Scan(&id); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(
 			`INSERT OR IGNORE INTO server_labels(server_id, label_id) VALUES(?,?)`,
@@ -271,6 +277,48 @@ func (s *Store) RemoveLabelsFromServers(serverIDs []int64, names []string) error
 		}
 	}
 	return nil
+}
+
+// DeleteLabel permanently deletes a label from the catalog AND removes it from
+// every server that has it (explicitly deleting server_labels rows so it does
+// not rely on SQLite foreign_keys pragma).
+func (s *Store) DeleteLabel(rawName string) (removedFromServers int64, deleted bool, err error) {
+	name, err := NormalizeLabelName(rawName)
+	if err != nil {
+		return 0, false, err
+	}
+	if name == "" {
+		return 0, false, fmt.Errorf("label name is required")
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var labelID int64
+	err = tx.QueryRow(`SELECT id FROM labels WHERE name=? COLLATE NOCASE`, name).Scan(&labelID)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+
+	res, err := tx.Exec(`DELETE FROM server_labels WHERE label_id=?`, labelID)
+	if err != nil {
+		return 0, false, err
+	}
+	removedFromServers, _ = res.RowsAffected()
+
+	if _, err := tx.Exec(`DELETE FROM labels WHERE id=?`, labelID); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return removedFromServers, true, nil
 }
 
 func (s *Store) labelsForServer(serverID int64) ([]string, error) {
@@ -383,6 +431,42 @@ func FilterServersByLabels(servers []Server, required []string) []Server {
 	out := make([]Server, 0, len(servers))
 	for _, srv := range servers {
 		if ServerHasAllLabels(srv, required) {
+			out = append(out, srv)
+		}
+	}
+	return out
+}
+
+// ServerHasNoLabels reports whether srv carries NONE of the excluded labels (case-insensitive).
+func ServerHasNoLabels(srv Server, excluded []string) bool {
+	if len(excluded) == 0 {
+		return true
+	}
+	have := map[string]struct{}{}
+	for _, l := range srv.Labels {
+		have[strings.ToLower(l)] = struct{}{}
+	}
+	for _, e := range excluded {
+		name, err := NormalizeLabelName(e)
+		if err != nil || name == "" {
+			continue
+		}
+		if _, ok := have[strings.ToLower(name)]; ok {
+			return false
+		}
+	}
+	return true
+}
+
+// FilterServersByLabelsNot keeps servers that do NOT have any of the excluded labels.
+func FilterServersByLabelsNot(servers []Server, excluded []string) []Server {
+	excluded, err := dedupeNormalized(excluded)
+	if err != nil || len(excluded) == 0 {
+		return servers
+	}
+	out := make([]Server, 0, len(servers))
+	for _, srv := range servers {
+		if ServerHasNoLabels(srv, excluded) {
 			out = append(out, srv)
 		}
 	}

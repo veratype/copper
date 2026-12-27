@@ -63,6 +63,48 @@ func (s *Server) handleAPIBatchLabels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type deleteLabelBody struct {
+	Name string `json:"name"`
+}
+
+// DELETE /api/labels (and POST /api/labels/delete) — permanently delete a label
+// from the catalog and detach it from every server carrying that label.
+func (s *Server) handleAPILabelDelete(w http.ResponseWriter, r *http.Request) {
+	var body deleteLabelBody
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+		s.writeAPIJSON(w, http.StatusBadRequest, apiActionResult{OK: false, Error: "invalid JSON: " + err.Error()})
+		return
+	}
+	name, err := store.NormalizeLabelName(body.Name)
+	if err != nil {
+		s.writeAPIJSON(w, http.StatusBadRequest, apiActionResult{OK: false, Error: err.Error()})
+		return
+	}
+	if name == "" {
+		s.writeAPIJSON(w, http.StatusBadRequest, apiActionResult{OK: false, Error: "label name is required"})
+		return
+	}
+	removed, deleted, err := s.store.DeleteLabel(name)
+	if err != nil {
+		s.writeAPIJSON(w, http.StatusInternalServerError, apiActionResult{OK: false, Error: err.Error()})
+		return
+	}
+	if !deleted {
+		s.writeAPIJSON(w, http.StatusNotFound, apiActionResult{OK: false, Error: "label not found"})
+		return
+	}
+	allLabels, _ := s.store.ListLabels()
+	if allLabels == nil {
+		allLabels = []string{}
+	}
+	s.writeAPIJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"label":                name,
+		"removed_from_servers": removed,
+		"all_labels":           allLabels,
+	})
+}
+
 func parseLabelsForm(r *http.Request) ([]string, error) {
 	// Prefer multi-value "label" checkboxes / chips; fall back to free-text "labels".
 	if vals := r.Form["label"]; len(vals) > 0 {
@@ -72,10 +114,11 @@ func parseLabelsForm(r *http.Request) ([]string, error) {
 }
 
 type serverListFilter struct {
-	Labels   []string
-	Status   string // "", declared, bound
-	Q        string
-	Hardware hardwareListFilter
+	Labels    []string // AND: server must have all of these labels
+	NotLabels []string // AND NOT: server must have none of these labels
+	Status    string   // "", declared, bound
+	Q         string
+	Hardware  hardwareListFilter
 }
 
 func parseServerListFilter(q url.Values) serverListFilter {
@@ -90,8 +133,35 @@ func parseServerListFilter(q url.Values) serverListFilter {
 			raw = []string{one}
 		}
 	}
-	names, _ := store.ParseLabelList(strings.Join(raw, ","))
-	f.Labels = names
+	rawNot := q["not_label"]
+	if len(rawNot) == 0 {
+		if one := strings.TrimSpace(q.Get("not_labels")); one != "" {
+			rawNot = []string{one}
+		}
+	}
+
+	// Support shorthand "!gpu" / "-gpu" inside label params in addition to not_label=gpu.
+	var incRaw, excRaw []string
+	for _, item := range raw {
+		for _, tok := range strings.FieldsFunc(item, func(r rune) bool { return r == ',' || r == ';' || r == '\n' || r == '\r' }) {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if strings.HasPrefix(tok, "!") || strings.HasPrefix(tok, "-") {
+				trimmed := strings.TrimSpace(tok[1:])
+				if trimmed != "" {
+					excRaw = append(excRaw, trimmed)
+				}
+				continue
+			}
+			incRaw = append(incRaw, tok)
+		}
+	}
+	excRaw = append(excRaw, rawNot...)
+
+	f.Labels, _ = store.ParseLabelList(strings.Join(incRaw, ","))
+	f.NotLabels, _ = store.ParseLabelList(strings.Join(excRaw, ","))
 	if f.Status != store.StatusDeclared && f.Status != store.StatusBound {
 		f.Status = ""
 	}
@@ -99,13 +169,16 @@ func parseServerListFilter(q url.Values) serverListFilter {
 }
 
 func (f serverListFilter) Active() bool {
-	return len(f.Labels) > 0 || f.Status != "" || f.Q != "" || f.Hardware.Active()
+	return len(f.Labels) > 0 || len(f.NotLabels) > 0 || f.Status != "" || f.Q != "" || f.Hardware.Active()
 }
 
 func applyServerListFilter(servers []store.Server, f serverListFilter) []store.Server {
 	out := servers
 	if len(f.Labels) > 0 {
 		out = store.FilterServersByLabels(out, f.Labels)
+	}
+	if len(f.NotLabels) > 0 {
+		out = store.FilterServersByLabelsNot(out, f.NotLabels)
 	}
 	if f.Status != "" {
 		filtered := make([]store.Server, 0, len(out))

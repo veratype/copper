@@ -281,6 +281,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/servers/sync-dhcp", s.auth(s.handleAPIServersSyncDHCP))
 	mux.Handle("GET /api/servers/busy", s.auth(s.handleAPIServersBusy))
 	mux.Handle("POST /api/servers/labels", s.auth(s.handleAPIBatchLabels))
+	mux.Handle("DELETE /api/labels", s.auth(s.handleAPILabelDelete))
+	mux.Handle("POST /api/labels/delete", s.auth(s.handleAPILabelDelete))
 	mux.Handle("GET /api/servers/inventory.zip", s.auth(s.handleAPIInventoryZIP))
 	mux.Handle("GET /api/servers/{id}", s.auth(s.handleAPIServerGet))
 	mux.Handle("PUT /api/servers/{id}", s.auth(s.handleAPIServerUpdate))

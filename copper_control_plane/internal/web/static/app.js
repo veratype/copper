@@ -120,12 +120,13 @@
         raidFamily: {},
         dataIPs: {},
         filters: {
-          q: "", status: "", labels: [],
-          cpu: "", cpu_min: "", ram_min: "", ram_max: "",
-          gpu: "", gpu_type: "", nic_min: "", psu_min: "",
-          hdd_min: "", nvme_min: "", ssd_min: "",
+          q: "", status: "", labels: [], not_labels: [],
+          cpu: "", cpu_not: "", cpu_min: "", ram_min: "", ram_max: "",
+          gpu: "", gpu_type: "", gpu_type_not: "", nic_min: "", psu_min: "",
+          hdd_min: "", nvme_min: "", ssd_min: "", hw_not: false,
         },
         selectedIds: new Set(),
+        selectedOnly: false,
         rowStatus: {},
         hwFilterOpen: false,
         zipIds: [],
@@ -1820,21 +1821,26 @@
   // --- SERVERS LIST VIEW ---
   var ServersView = (function () {
     function filtersFromQuery(q) {
+      var hwNotRaw = String(q.get("hw_not") || "").toLowerCase();
       var f = {
         q: q.get("q") || "",
         status: q.get("status") || "",
         labels: q.getAll("label").filter(Boolean),
+        not_labels: q.getAll("not_label").filter(Boolean),
         cpu: q.get("cpu") || "",
+        cpu_not: q.get("cpu_not") || "",
         cpu_min: q.get("cpu_min") || "",
         ram_min: q.get("ram_min") || "",
         ram_max: q.get("ram_max") || "",
         gpu: q.get("gpu") || "",
         gpu_type: q.get("gpu_type") || "",
+        gpu_type_not: q.get("gpu_type_not") || "",
         nic_min: q.get("nic_min") || "",
         psu_min: q.get("psu_min") || "",
         hdd_min: q.get("hdd_min") || "",
         nvme_min: q.get("nvme_min") || "",
         ssd_min: q.get("ssd_min") || "",
+        hw_not: hwNotRaw === "1" || hwNotRaw === "true" || hwNotRaw === "yes",
       };
       return f;
     }
@@ -1844,22 +1850,24 @@
       if (f.q) q.set("q", f.q);
       if (f.status) q.set("status", f.status);
       (f.labels || []).forEach(function (l) { q.append("label", l); });
-      ["cpu", "cpu_min", "ram_min", "ram_max", "gpu", "gpu_type", "nic_min", "psu_min", "hdd_min", "nvme_min", "ssd_min"].forEach(function (k) {
+      (f.not_labels || []).forEach(function (l) { q.append("not_label", l); });
+      ["cpu", "cpu_not", "cpu_min", "ram_min", "ram_max", "gpu", "gpu_type", "gpu_type_not", "nic_min", "psu_min", "hdd_min", "nvme_min", "ssd_min"].forEach(function (k) {
         if (f[k]) q.set(k, String(f[k]));
       });
+      if (f.hw_not && countActiveHWFilters(f) > 0) q.set("hw_not", "1");
       return q;
     }
 
     function countActiveHWFilters(f) {
       var n = 0;
-      ["cpu", "cpu_min", "ram_min", "ram_max", "gpu", "gpu_type", "nic_min", "psu_min", "hdd_min", "nvme_min", "ssd_min"].forEach(function (k) {
+      ["cpu", "cpu_not", "cpu_min", "ram_min", "ram_max", "gpu", "gpu_type", "gpu_type_not", "nic_min", "psu_min", "hdd_min", "nvme_min", "ssd_min"].forEach(function (k) {
         if (f[k]) n++;
       });
       return n;
     }
 
     function isFilterActive(f) {
-      return !!(f.q || f.status || (f.labels && f.labels.length) || countActiveHWFilters(f) > 0);
+      return !!(f.q || f.status || (f.labels && f.labels.length) || (f.not_labels && f.not_labels.length) || countActiveHWFilters(f) > 0);
     }
 
     function isPowerCycleAction(action) {
@@ -1972,6 +1980,7 @@
           // Drop selectedIds that are no longer in the filtered list
           var present = new Set(st.list.map(function (s) { return String(s.id); }));
           st.selectedIds.forEach(function (id) { if (!present.has(id)) st.selectedIds.delete(id); });
+          if (st.selectedIds.size === 0) st.selectedOnly = false;
           if (mounted) render();
         } catch (err) {
           if (err && err.status !== 401) Store.setBanner("", err.message || String(err));
@@ -2038,6 +2047,17 @@
         if (selAll) {
           selAll.checked = st.list.length > 0 && n === st.list.length;
           selAll.indeterminate = n > 0 && n < st.list.length;
+        }
+        var selOnlyBtn = $("toggle-selected-only");
+        if (selOnlyBtn) {
+          var active = !!(st.selectedOnly && n > 0);
+          selOnlyBtn.disabled = !active && n === 0;
+          selOnlyBtn.classList.toggle("is-active", active);
+          selOnlyBtn.setAttribute("aria-pressed", active ? "true" : "false");
+          selOnlyBtn.textContent = active ? "# ✓" : "#";
+          selOnlyBtn.title = active
+            ? ("Showing " + n + " selected server" + (n === 1 ? "" : "s") + " only — click to show all")
+            : (n > 0 ? ("Click to show only the " + n + " selected server" + (n === 1 ? "" : "s")) : "Select servers to filter by checked");
         }
         var zip = $("batch-zip");
         if (zip) {
@@ -2246,14 +2266,28 @@
             : "");
         var labelSet = {};
         (f.labels || []).forEach(function (l) { labelSet[l.toLowerCase()] = true; });
+        var notLabelSet = {};
+        (f.not_labels || []).forEach(function (l) { notLabelSet[l.toLowerCase()] = true; });
 
         var labelsHTML = "";
         if (st.allLabels.length) {
           labelsHTML =
-            '<fieldset class="filter-labels"><legend>Labels <span class="muted">(match all)</span></legend><div class="label-chip-row">' +
+            '<fieldset class="filter-labels"><legend>Labels <span class="muted">(click: AND · click again: NOT · click again: off)</span></legend><div class="label-chip-row">' +
             st.allLabels.map(function (l) {
-              var on = !!labelSet[l.toLowerCase()];
-              return '<label class="label-chip ' + (on ? "is-on" : "") + '"><input type="checkbox" name="label" value="' + esc(l) + '"' + (on ? " checked" : "") + "><span>" + esc(l) + "</span></label>";
+              var low = l.toLowerCase();
+              var state = notLabelSet[low] ? "exclude" : (labelSet[low] ? "include" : "off");
+              var cls = state === "include" ? "is-on" : (state === "exclude" ? "is-not" : "");
+              var prefix = state === "include" ? '<span class="chip-op">+</span>' : (state === "exclude" ? '<span class="chip-op">NOT</span>' : "");
+              var hiddenInp = state === "include"
+                ? '<input type="hidden" name="label" value="' + esc(l) + '">'
+                : (state === "exclude" ? '<input type="hidden" name="not_label" value="' + esc(l) + '">' : "");
+              return '<span class="label-chip-wrap">' +
+                '<button type="button" class="label-chip label-chip-toggle ' + cls + '" data-label="' + esc(l) + '" data-state="' + state + '" aria-pressed="' + (state !== "off" ? "true" : "false") + '">' +
+                  prefix + "<span>" + esc(l) + "</span>" +
+                "</button>" +
+                hiddenInp +
+                '<button type="button" class="label-chip-del" data-label="' + esc(l) + '" title="Delete label “' + esc(l) + '” from all servers" aria-label="Delete label ' + esc(l) + '">×</button>' +
+              "</span>";
             }).join("") +
             "</div></fieldset>";
         }
@@ -2266,7 +2300,11 @@
             ? '<p class="empty">No servers match these filters. <a href="/" id="clear-filters-empty">Clear filters</a>.</p>'
             : '<p class="empty">No servers yet. Add BMC endpoints manually or <a href="/servers/import" data-copper-nav>import data</a> (CSV / NetBox). Imported rows stay <em>declared</em> until you Probe with credentials or OOB DHCP matches MAC/IP.</p>';
         } else {
-          var rows = st.list.map(function (srv, idx) {
+          if (st.selectedIds.size === 0 && st.selectedOnly) st.selectedOnly = false;
+          var visibleList = (st.selectedOnly && st.selectedIds.size > 0)
+            ? st.list.filter(function (s) { return st.selectedIds.has(String(s.id)); })
+            : st.list;
+          var rows = visibleList.map(function (srv, idx) {
             var sid = String(srv.id);
             var dip = st.dataIPs[sid] || "";
             var rf = st.raidFamily[sid] || "";
@@ -2396,7 +2434,8 @@
               '<button type="button" class="btn" id="batch-labels-run">Apply to selected</button>' +
             "</div>" +
             '<div class="table-wrap"><table id="servers-table"><thead><tr>' +
-              '<th class="col-num">#</th><th class="col-check"></th><th>Server</th><th>Network</th><th>Hardware</th><th>Actions</th>' +
+              '<th class="col-num"><button type="button" id="toggle-selected-only" class="col-num-filter-btn' + (st.selectedOnly && st.selectedIds.size > 0 ? " is-active" : "") + '"' + (!st.selectedOnly && st.selectedIds.size === 0 ? " disabled" : "") + ' aria-pressed="' + (st.selectedOnly && st.selectedIds.size > 0 ? "true" : "false") + '" title="' + (st.selectedOnly && st.selectedIds.size > 0 ? "Showing selected only — click to show all" : (st.selectedIds.size > 0 ? "Click to show only selected servers" : "Select servers to filter by checked")) + '">' + (st.selectedOnly && st.selectedIds.size > 0 ? "# ✓" : "#") + "</button></th>" +
+              '<th class="col-check"></th><th>Server</th><th>Network</th><th>Hardware</th><th>Actions</th>' +
             "</tr></thead><tbody>" + rows + "</tbody></table></div>" +
             '<div id="batch-mount-panel" class="panel stack batch-mount-panel"' + (st.mountPanelOpen ? "" : " hidden") + ">" +
               '<div class="row"><h2>Batch Mount &amp; boot</h2><button type="button" class="btn ghost" id="batch-mount-cancel">Cancel</button></div>' +
@@ -2443,21 +2482,24 @@
               "</div>" +
               labelsHTML +
               '<details class="filter-hw-details" id="filter-hw-details"' + (hwOpen ? " open" : "") + ">" +
-                '<summary class="filter-hw-summary">Hardware filters <span class="muted">(from inventory · AND)</span>' +
-                  (hwActiveCount > 0 ? '<span class="filter-hw-count">' + hwActiveCount + " active</span>" : "") +
+                '<summary class="filter-hw-summary">Hardware filters <span class="muted">(from inventory · AND / NOT)</span>' +
+                  (hwActiveCount > 0 ? '<span class="filter-hw-count">' + (f.hw_not ? "NOT · " : "") + hwActiveCount + " active</span>" : "") +
                 "</summary>" +
                 '<div class="filter-hw-grid">' +
                   '<label>CPU type<input type="text" name="cpu" value="' + esc(f.cpu) + '" placeholder="Xeon, EPYC…" autocomplete="off"></label>' +
+                  '<label>Exclude CPU (NOT)<input type="text" name="cpu_not" value="' + esc(f.cpu_not) + '" placeholder="e.g. EPYC" autocomplete="off"></label>' +
                   '<label>Min CPUs<input type="number" name="cpu_min" min="0" value="' + esc(f.cpu_min) + '" placeholder="e.g. 2"></label>' +
                   '<label>Min RAM (GiB)<input type="number" name="ram_min" min="0" value="' + esc(f.ram_min) + '" placeholder="e.g. 128"></label>' +
                   '<label>Max RAM (GiB)<input type="number" name="ram_max" min="0" value="' + esc(f.ram_max) + '"></label>' +
                   '<label>GPU<select name="gpu"><option value=""' + (f.gpu === "" ? " selected" : "") + '>Any</option><option value="any"' + (/^(any|yes|1)$/i.test(f.gpu) ? " selected" : "") + '>Has GPU</option><option value="none"' + (/^(none|no|0)$/i.test(f.gpu) ? " selected" : "") + ">No GPU</option></select></label>" +
                   '<label>GPU type<input type="text" name="gpu_type" value="' + esc(f.gpu_type) + '" placeholder="A100, H100…" autocomplete="off"></label>' +
+                  '<label>Exclude GPU (NOT)<input type="text" name="gpu_type_not" value="' + esc(f.gpu_type_not) + '" placeholder="e.g. A100" autocomplete="off"></label>' +
                   '<label>Min NICs<input type="number" name="nic_min" min="0" value="' + esc(f.nic_min) + '"></label>' +
                   '<label>Min PSUs<input type="number" name="psu_min" min="0" value="' + esc(f.psu_min) + '"></label>' +
                   '<label>Min HDDs<input type="number" name="hdd_min" min="0" value="' + esc(f.hdd_min) + '"></label>' +
                   '<label>Min NVMe<input type="number" name="nvme_min" min="0" value="' + esc(f.nvme_min) + '"></label>' +
                   '<label>Min SSDs<input type="number" name="ssd_min" min="0" value="' + esc(f.ssd_min) + '" placeholder="any SSD/NVMe"></label>' +
+                  '<label class="check filter-hw-not"><input type="checkbox" name="hw_not" value="1"' + (f.hw_not ? " checked" : "") + '><span>Invert hardware match (NOT)</span></label>' +
                 "</div>" +
               "</details>" +
             "</form>" +
@@ -2471,7 +2513,12 @@
       }
 
       function clearFilters() {
-        st.filters = { q: "", status: "", labels: [], cpu: "", cpu_min: "", ram_min: "", ram_max: "", gpu: "", gpu_type: "", nic_min: "", psu_min: "", hdd_min: "", nvme_min: "", ssd_min: "" };
+        st.filters = {
+          q: "", status: "", labels: [], not_labels: [],
+          cpu: "", cpu_not: "", cpu_min: "", ram_min: "", ram_max: "",
+          gpu: "", gpu_type: "", gpu_type_not: "", nic_min: "", psu_min: "",
+          hdd_min: "", nvme_min: "", ssd_min: "", hw_not: false,
+        };
         history.replaceState({ copperSPA: true }, "", "/");
         fetchServers({ reconcile: false });
       }
@@ -2486,21 +2533,98 @@
               q: String(fd.get("q") || "").trim(),
               status: String(fd.get("status") || ""),
               labels: fd.getAll("label").map(String).filter(Boolean),
+              not_labels: fd.getAll("not_label").map(String).filter(Boolean),
               cpu: String(fd.get("cpu") || "").trim(),
+              cpu_not: String(fd.get("cpu_not") || "").trim(),
               cpu_min: String(fd.get("cpu_min") || "").trim(),
               ram_min: String(fd.get("ram_min") || "").trim(),
               ram_max: String(fd.get("ram_max") || "").trim(),
               gpu: String(fd.get("gpu") || ""),
               gpu_type: String(fd.get("gpu_type") || "").trim(),
+              gpu_type_not: String(fd.get("gpu_type_not") || "").trim(),
               nic_min: String(fd.get("nic_min") || "").trim(),
               psu_min: String(fd.get("psu_min") || "").trim(),
               hdd_min: String(fd.get("hdd_min") || "").trim(),
               nvme_min: String(fd.get("nvme_min") || "").trim(),
               ssd_min: String(fd.get("ssd_min") || "").trim(),
+              hw_not: fd.get("hw_not") === "1",
             };
             var q = queryFromFilters(st.filters);
             history.replaceState({ copperSPA: true }, "", q.toString() ? "/?" + q.toString() : "/");
             fetchServers({ reconcile: false });
+          });
+          filterForm.addEventListener("click", async function (ev) {
+            var toggleBtn = ev.target && ev.target.closest && ev.target.closest(".label-chip-toggle");
+            if (toggleBtn) {
+              ev.preventDefault();
+              var cur = toggleBtn.getAttribute("data-state") || "off";
+              var next = cur === "off" ? "include" : (cur === "include" ? "exclude" : "off");
+              var lbl = toggleBtn.getAttribute("data-label") || "";
+              toggleBtn.setAttribute("data-state", next);
+              toggleBtn.setAttribute("aria-pressed", next !== "off" ? "true" : "false");
+              toggleBtn.classList.toggle("is-on", next === "include");
+              toggleBtn.classList.toggle("is-not", next === "exclude");
+              var opEl = toggleBtn.querySelector(".chip-op");
+              if (next === "off") {
+                if (opEl) opEl.remove();
+              } else {
+                if (!opEl) {
+                  opEl = document.createElement("span");
+                  opEl.className = "chip-op";
+                  toggleBtn.insertBefore(opEl, toggleBtn.firstChild);
+                }
+                opEl.textContent = next === "include" ? "+" : "NOT";
+              }
+              var wrap = toggleBtn.closest(".label-chip-wrap");
+              if (wrap) {
+                wrap.querySelectorAll('input[type="hidden"]').forEach(function (el) { el.remove(); });
+                if (next !== "off" && lbl) {
+                  var inp = document.createElement("input");
+                  inp.type = "hidden";
+                  inp.name = next === "include" ? "label" : "not_label";
+                  inp.value = lbl;
+                  wrap.appendChild(inp);
+                }
+              }
+              return;
+            }
+            var delBtn = ev.target && ev.target.closest && ev.target.closest(".label-chip-del");
+            if (!delBtn || delBtn.disabled) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            var labelName = delBtn.getAttribute("data-label") || "";
+            if (!labelName) return;
+            var ok = window.confirm(
+              'Delete label "' + labelName + '"?\n\n' +
+              'This will permanently delete "' + labelName + '" and remove it from all servers that have it.'
+            );
+            if (!ok) return;
+            delBtn.disabled = true;
+            Store.clearBanner();
+            showBusy('Deleting label "' + labelName + '"…');
+            try {
+              var res = await api("DELETE", "/api/labels", { name: labelName });
+              var low = labelName.toLowerCase();
+              st.filters.labels = (st.filters.labels || []).filter(function (x) {
+                return String(x).toLowerCase() !== low;
+              });
+              st.filters.not_labels = (st.filters.not_labels || []).filter(function (x) {
+                return String(x).toLowerCase() !== low;
+              });
+              var q = queryFromFilters(st.filters);
+              history.replaceState({ copperSPA: true }, "", q.toString() ? "/?" + q.toString() : "/");
+              var n = (res && typeof res.removed_from_servers === "number") ? res.removed_from_servers : 0;
+              Store.setBanner(
+                'Deleted label "' + labelName + '" (removed from ' + n + " server" + (n === 1 ? "" : "s") + ").",
+                ""
+              );
+              await fetchServers({ reconcile: false });
+            } catch (err) {
+              Store.setBanner("", err.message || String(err));
+              delBtn.disabled = false;
+            } finally {
+              hideBusy();
+            }
           });
         }
         var clearBtn = $("btn-clear-filters");
@@ -2536,10 +2660,26 @@
           if (!cb) return;
           if (cb.checked) st.selectedIds.add(cb.value);
           else st.selectedIds.delete(cb.value);
+          if (st.selectedOnly) {
+            if (st.selectedIds.size === 0) st.selectedOnly = false;
+            render();
+            return;
+          }
           updateBatchControls();
         });
 
         tbl.addEventListener("click", async function (ev) {
+          var selOnlyToggle = ev.target && ev.target.closest && ev.target.closest("#toggle-selected-only");
+          if (selOnlyToggle) {
+            if (st.selectedOnly) {
+              st.selectedOnly = false;
+              render();
+            } else if (st.selectedIds.size > 0) {
+              st.selectedOnly = true;
+              render();
+            }
+            return;
+          }
           var toggleErr = ev.target && ev.target.closest && ev.target.closest(".srv-error-toggle");
           if (toggleErr) {
             var tid = toggleErr.getAttribute("data-id");
@@ -2597,12 +2737,22 @@
         if (selAll) selAll.addEventListener("change", function () {
           st.selectedIds.clear();
           if (selAll.checked) st.list.forEach(function (s) { st.selectedIds.add(String(s.id)); });
+          if (st.selectedOnly) {
+            if (st.selectedIds.size === 0) st.selectedOnly = false;
+            render();
+            return;
+          }
           tbl.querySelectorAll(".batch-check").forEach(function (c) { c.checked = selAll.checked; });
           updateBatchControls();
         });
         var selNone = $("batch-select-none");
         if (selNone) selNone.addEventListener("click", function () {
           st.selectedIds.clear();
+          if (st.selectedOnly) {
+            st.selectedOnly = false;
+            render();
+            return;
+          }
           tbl.querySelectorAll(".batch-check").forEach(function (c) { c.checked = false; });
           updateBatchControls();
         });
@@ -2610,6 +2760,11 @@
         if (selBound) selBound.addEventListener("click", function () {
           st.selectedIds.clear();
           st.list.forEach(function (s) { if (s.status === "bound") st.selectedIds.add(String(s.id)); });
+          if (st.selectedOnly) {
+            if (st.selectedIds.size === 0) st.selectedOnly = false;
+            render();
+            return;
+          }
           tbl.querySelectorAll(".batch-check").forEach(function (c) { c.checked = st.selectedIds.has(c.value); });
           updateBatchControls();
         });
@@ -2617,6 +2772,11 @@
         if (selDecl) selDecl.addEventListener("click", function () {
           st.selectedIds.clear();
           st.list.forEach(function (s) { if (s.status === "declared") st.selectedIds.add(String(s.id)); });
+          if (st.selectedOnly) {
+            if (st.selectedIds.size === 0) st.selectedOnly = false;
+            render();
+            return;
+          }
           tbl.querySelectorAll(".batch-check").forEach(function (c) { c.checked = st.selectedIds.has(c.value); });
           updateBatchControls();
         });
