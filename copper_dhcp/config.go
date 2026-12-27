@@ -58,9 +58,11 @@ type Config struct {
 	AllowAll bool `yaml:"allow_all" json:"allow_all"`
 
 	// AllowMACs is an allowlist (ignored when AllowAll is true).
+	// Entries may be exact MACs or wildcard patterns (e.g. "fa:fb:fc:*").
 	AllowMACs []string `yaml:"allow_macs" json:"allow_macs"`
 
 	// DenyMACs is always refused, even if AllowAll or listed in AllowMACs.
+	// Entries may be exact MACs or wildcard patterns (e.g. "fa:fb:fc:*").
 	DenyMACs []string `yaml:"deny_macs" json:"deny_macs"`
 
 	// Reservations are fixed MAC→IP bindings (IPs may be outside the dynamic range).
@@ -82,11 +84,13 @@ type Normalized struct {
 	LeaseTime  time.Duration
 	NextServer net.IP
 	BootFile   string
-	AllowAll   bool
-	AllowMACs  map[string]struct{}
-	DenyMACs   map[string]struct{}
-	ReserveMAC map[string]net.IP // mac key → IP
-	ReserveIP  map[string]string // ip string → mac key
+	AllowAll      bool
+	AllowMACs     map[string]struct{}
+	AllowPatterns []MACPattern
+	DenyMACs      map[string]struct{}
+	DenyPatterns  []MACPattern
+	ReserveMAC    map[string]net.IP // mac key → IP
+	ReserveIP     map[string]string // ip string → mac key
 }
 
 // Normalize validates and parses Config.
@@ -175,20 +179,46 @@ func (c Config) Normalize() (*Normalized, error) {
 	}
 
 	allow := map[string]struct{}{}
+	var allowPatterns []MACPattern
+	seenAllowPat := map[string]struct{}{}
 	for _, m := range c.AllowMACs {
-		k, err := normalizeMAC(m)
+		canon, isWild, err := NormalizeMACRule(m)
 		if err != nil {
 			return nil, fmt.Errorf("allow_macs: %w", err)
 		}
-		allow[k] = struct{}{}
+		if isWild {
+			if _, dup := seenAllowPat[canon]; !dup {
+				p, err := ParseMACPattern(canon)
+				if err != nil {
+					return nil, fmt.Errorf("allow_macs: %w", err)
+				}
+				seenAllowPat[canon] = struct{}{}
+				allowPatterns = append(allowPatterns, p)
+			}
+			continue
+		}
+		allow[canon] = struct{}{}
 	}
 	deny := map[string]struct{}{}
+	var denyPatterns []MACPattern
+	seenDenyPat := map[string]struct{}{}
 	for _, m := range c.DenyMACs {
-		k, err := normalizeMAC(m)
+		canon, isWild, err := NormalizeMACRule(m)
 		if err != nil {
 			return nil, fmt.Errorf("deny_macs: %w", err)
 		}
-		deny[k] = struct{}{}
+		if isWild {
+			if _, dup := seenDenyPat[canon]; !dup {
+				p, err := ParseMACPattern(canon)
+				if err != nil {
+					return nil, fmt.Errorf("deny_macs: %w", err)
+				}
+				seenDenyPat[canon] = struct{}{}
+				denyPatterns = append(denyPatterns, p)
+			}
+			continue
+		}
+		deny[canon] = struct{}{}
 	}
 
 	resMAC := map[string]net.IP{}
@@ -213,29 +243,31 @@ func (c Config) Normalize() (*Normalized, error) {
 		allow[mac] = struct{}{} // reservations imply allow
 	}
 
-	if !c.AllowAll && len(allow) == 0 {
+	if !c.AllowAll && len(allow) == 0 && len(allowPatterns) == 0 {
 		return nil, fmt.Errorf("allow_all is false but allow_macs/reservations are empty — server would answer nobody")
 	}
 
 	return &Normalized{
-		Interface:  c.Interface,
-		ListenHost: listenIP,
-		ListenPort: port,
-		ServerIP:   serverIP,
-		Subnet:     subnet,
-		Mask:       subnet.Mask,
-		RangeStart: start,
-		RangeEnd:   end,
-		Gateway:    gw,
-		DNS:        dns,
-		LeaseTime:  lease,
-		NextServer: next,
-		BootFile:   c.BootFile,
-		AllowAll:   c.AllowAll,
-		AllowMACs:  allow,
-		DenyMACs:   deny,
-		ReserveMAC: resMAC,
-		ReserveIP:  resIP,
+		Interface:     c.Interface,
+		ListenHost:    listenIP,
+		ListenPort:    port,
+		ServerIP:      serverIP,
+		Subnet:        subnet,
+		Mask:          subnet.Mask,
+		RangeStart:    start,
+		RangeEnd:      end,
+		Gateway:       gw,
+		DNS:           dns,
+		LeaseTime:     lease,
+		NextServer:    next,
+		BootFile:      c.BootFile,
+		AllowAll:      c.AllowAll,
+		AllowMACs:     allow,
+		AllowPatterns: allowPatterns,
+		DenyMACs:      deny,
+		DenyPatterns:  denyPatterns,
+		ReserveMAC:    resMAC,
+		ReserveIP:     resIP,
 	}, nil
 }
 
@@ -247,11 +279,23 @@ func (n *Normalized) MACAllowed(mac net.HardwareAddr) bool {
 	if _, denied := n.DenyMACs[key]; denied {
 		return false
 	}
+	for _, p := range n.DenyPatterns {
+		if p.Match(key) {
+			return false
+		}
+	}
 	if n.AllowAll {
 		return true
 	}
-	_, ok := n.AllowMACs[key]
-	return ok
+	if _, ok := n.AllowMACs[key]; ok {
+		return true
+	}
+	for _, p := range n.AllowPatterns {
+		if p.Match(key) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeMAC(s string) (string, error) {

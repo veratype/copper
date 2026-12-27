@@ -22,12 +22,12 @@ func (s *Store) PurgeInventoryAndDHCP() error {
 		`DELETE FROM jobs`,
 		`DELETE FROM data_dhcp_leases`,
 		`DELETE FROM agent_commands`,
-		`DELETE FROM settings WHERE key IN (?, ?, ?, ?)`,
+		`DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?)`,
 	}
 	for i, q := range stmts {
 		var execErr error
 		if i == len(stmts)-1 {
-			_, execErr = tx.Exec(q, settingAgentDHCP, settingLocalDHCP, settingAgentCache, settingDataLeaseBindings)
+			_, execErr = tx.Exec(q, settingAgentDHCP, settingLocalDHCP, settingAgentDHCPExtras, settingLocalDHCPExtras, settingAgentCache, settingDataLeaseBindings)
 		} else {
 			_, execErr = tx.Exec(q)
 		}

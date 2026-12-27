@@ -22,11 +22,14 @@ type BlockDisk struct {
 
 // NICInfo is a data-plane network interface on the live OS.
 type NICInfo struct {
-	Name       string   `json:"name"`
-	MAC        string   `json:"mac,omitempty"`
-	Addresses  []string `json:"addresses,omitempty"`
-	State      string   `json:"state,omitempty"`
-	Type       string   `json:"type,omitempty"`
+	Name      string   `json:"name"`
+	MAC       string   `json:"mac,omitempty"`
+	Addresses []string `json:"addresses,omitempty"`
+	State     string   `json:"state,omitempty"`
+	Type      string   `json:"type,omitempty"`
+	Virtual   bool     `json:"virtual,omitempty"`
+	Bus       string   `json:"bus,omitempty"`
+	Driver    string   `json:"driver,omitempty"`
 }
 
 // ListBlockDisks returns non-partition disks via lsblk JSON.
@@ -108,7 +111,20 @@ for path in sorted(glob.glob("/sys/class/net/*")):
                 addrs.append(parts[3])
     except Exception:
         pass
-    out.append({"name":name,"mac":mac,"addresses":addrs,"state":state,"type":typ})
+    dev_path=os.path.join(path,"device")
+    virtual=not os.path.exists(dev_path)
+    bus=""
+    driver=""
+    if not virtual:
+        try:
+            bus=os.path.basename(os.path.realpath(os.path.join(dev_path,"subsystem")))
+        except Exception:
+            pass
+        try:
+            driver=os.path.basename(os.path.realpath(os.path.join(dev_path,"driver")))
+        except Exception:
+            pass
+    out.append({"name":name,"mac":mac,"addresses":addrs,"state":state,"type":typ,"virtual":virtual,"bus":bus,"driver":driver})
 print(json.dumps(out))
 PY`
 	raw, err := RunSSH(ctx, h.IP, h.Creds, "bash -lc "+ShellQuote(script))

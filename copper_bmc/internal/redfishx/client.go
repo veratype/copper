@@ -457,9 +457,10 @@ func (c *Client) Inventory(t Target) (*SystemInventory, error) {
 	inv.Chassis = collectChassis(api)
 	inv.PSU = collectPSU(api)
 	inv.Fans = collectFans(api)
-	// Drop any host-network MAC that is really a BMC / manager link MAC
+	// Drop any host-network or PCIe MAC that is really a BMC / manager link MAC
 	// (defense in depth if a vendor names the virtual NIC oddly).
 	inv.Network = filterBMCMACsFromHostNICs(inv.Network, inv.BMC)
+	inv.PCIe = filterBMCMACsFromPCIe(inv.PCIe, inv.BMC)
 	inv.Counts = InventoryCounts{
 		CPU:     len(inv.CPU),
 		RAM:     len(inv.RAM),
@@ -548,7 +549,7 @@ func boardSerialFromOEM(raw json.RawMessage) string {
 	return found
 }
 
-func filterBMCMACsFromHostNICs(nics []NICInfo, bmcs []BMCInfo) []NICInfo {
+func bmcMACSet(bmcs []BMCInfo) map[string]struct{} {
 	bmcMACs := map[string]struct{}{}
 	for _, b := range bmcs {
 		for _, m := range b.MACAddresses {
@@ -565,6 +566,11 @@ func filterBMCMACsFromHostNICs(nics []NICInfo, bmcs []BMCInfo) []NICInfo {
 			}
 		}
 	}
+	return bmcMACs
+}
+
+func filterBMCMACsFromHostNICs(nics []NICInfo, bmcs []BMCInfo) []NICInfo {
+	bmcMACs := bmcMACSet(bmcs)
 	if len(bmcMACs) == 0 {
 		return nics
 	}
@@ -580,6 +586,33 @@ func filterBMCMACsFromHostNICs(nics []NICInfo, bmcs []BMCInfo) []NICInfo {
 			}
 		}
 		out = append(out, n)
+	}
+	return out
+}
+
+func filterBMCMACsFromPCIe(devs []PCIeInfo, bmcs []BMCInfo) []PCIeInfo {
+	bmcMACs := bmcMACSet(bmcs)
+	if len(bmcMACs) == 0 || len(devs) == 0 {
+		return devs
+	}
+	out := make([]PCIeInfo, len(devs))
+	copy(out, devs)
+	for i := range out {
+		if len(out[i].MACAddresses) == 0 {
+			continue
+		}
+		kept := make([]string, 0, len(out[i].MACAddresses))
+		for _, m := range out[i].MACAddresses {
+			u := usableMAC(m)
+			if u == "" {
+				continue
+			}
+			if _, isBMC := bmcMACs[strings.ToLower(u)]; isBMC {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		out[i].MACAddresses = kept
 	}
 	return out
 }

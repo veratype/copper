@@ -12,6 +12,11 @@ func TestUsableMAC(t *testing.T) {
 		{"", ""},
 		{"00:00:00:00:00:00", ""},
 		{"00-00-00-00-00-00", ""},
+		{"ff:ff:ff:ff:ff:ff", ""},
+		{"01:00:5e:00:00:fb", ""},
+		{"01:80:c2:00:00:0e", ""},
+		{"33:33:00:00:00:01", ""},
+		{"50:00:c5:00:a1:b2:c3:d4", ""}, // 8-byte SAS WWN
 		{"not-a-mac", ""},
 	}
 	for _, tc := range tests {
@@ -66,14 +71,39 @@ func TestNICAccumulatorPermanentOnly(t *testing.T) {
 }
 
 func TestIsBMCLinkEthernet(t *testing.T) {
-	if !isBMCLinkEthernet("ToManager", "Manager Ethernet Interface") {
-		t.Fatal("ToManager must be skipped (Supermicro System EthernetInterfaces)")
+	for _, tc := range []struct {
+		id, name string
+		want     bool
+	}{
+		{"ToManager", "Manager Ethernet Interface", true},
+		{"ToHost", "Manager Ethernet Interface", true},
+		{"usb0", "USB NIC", true},
+		{"1", "Redfish Host Interface", true},
+		{"2", "iLO Virtual NIC", true},
+		{"1", "AOC_NIC1", false},
+		{"NIC.Integrated.1-1", "Embedded LOM 1 Port 1", false},
+	} {
+		if got := isBMCLinkEthernet(tc.id, tc.name); got != tc.want {
+			t.Fatalf("isBMCLinkEthernet(%q, %q) = %v, want %v", tc.id, tc.name, got, tc.want)
+		}
 	}
-	if !isBMCLinkEthernet("ToHost", "Manager Ethernet Interface") {
-		t.Fatal("ToHost must be skipped")
+}
+
+func TestFilterBMCMACsFromPCIe(t *testing.T) {
+	devs := []PCIeInfo{
+		{ID: "NIC1", Name: "ConnectX-6", MACAddresses: []string{"98:03:9b:aa:bb:01", "7C:C2:55:60:4C:AC", "00:00:00:00:00:00"}},
+		{ID: "BMC1", Name: "BMC Link", MACAddresses: []string{"BE:3A:F2:B6:05:9F"}},
 	}
-	if isBMCLinkEthernet("1", "AOC_NIC1") {
-		t.Fatal("real host NIC must not be skipped")
+	bmcs := []BMCInfo{{
+		MACAddresses: []string{"7C:C2:55:60:4C:AC"},
+		Network:      []NICInfo{{MACAddress: "BE:3A:F2:B6:05:9F"}},
+	}}
+	got := filterBMCMACsFromPCIe(devs, bmcs)
+	if len(got[0].MACAddresses) != 1 || got[0].MACAddresses[0] != "98:03:9b:aa:bb:01" {
+		t.Fatalf("dev0 MACs = %#v, want only real data NIC", got[0].MACAddresses)
+	}
+	if len(got[1].MACAddresses) != 0 {
+		t.Fatalf("dev1 MACs = %#v, want empty after BMC filter", got[1].MACAddresses)
 	}
 }
 

@@ -80,12 +80,29 @@ func TestCollectMACsFromJSONNestedPCIeAndBMC(t *testing.T) {
 
 func TestCollectMACsFromJSONSkipsZeroAndNonMAC(t *testing.T) {
 	payload := `{
-  "network": [{"mac_address": "00:00:00:00:00:00"}],
+  "network": [
+    {"mac_address": "00:00:00:00:00:00"},
+    {"mac_address": "ff:ff:ff:ff:ff:ff"},
+    {"mac_address": "01:00:5e:00:00:fb"},
+    {"mac_address": "01:80:c2:00:00:0e"},
+    {"mac_address": "7c:c2:55:60:4c:ac"}
+  ],
+  "storage": [
+    {"id": "Drive0", "serial_number": "50:00:c5:00:a1:b2:c3:d4"},
+    {"id": "Drive1", "wwn": "50:00:c5:00:de:ad:be:ef"}
+  ],
+  "bmc": [
+    {"mac_addresses": ["7C:C2:55:60:4C:AC"]}
+  ],
   "system": {"serial_number": "NOT-A-MAC", "uuid": "12345678-1234-1234-1234-123456789abc"},
-  "pcie": [{"mac_addresses": ["AA:BB:CC:DD:EE:FF", "garbage"]}]
+  "pcie": [{"mac_addresses": ["AA:BB:CC:DD:EE:FF", "7c:c2:55:60:4c:ac", "garbage"]}]
 }`
 	got := collectMACsFromJSON(payload)
 	if len(got) != 1 || strings.ToLower(got[0]) != "aa:bb:cc:dd:ee:ff" {
-		t.Fatalf("got %#v", got)
+		t.Fatalf("got %#v, want only [aa:bb:cc:dd:ee:ff]", got)
+	}
+	_, parsed := parseInventoryHostNICs(payload)
+	if len(parsed) != 1 || strings.ToLower(parsed[0].mac) != "aa:bb:cc:dd:ee:ff" {
+		t.Fatalf("parseInventoryHostNICs got %#v, want only aa:bb:cc:dd:ee:ff", parsed)
 	}
 }

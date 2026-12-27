@@ -6154,6 +6154,7 @@
         st.loaded = true;
         st.data = data;
         st.draft = draftFromData(data);
+        st.dirty = false;
         if (mounted) render();
       }
 
@@ -6228,8 +6229,8 @@
             '<label>Lease time<input data-oob="lease_time" value="' + esc(dr.lease_time) + '" placeholder="1h"></label>' +
             '<label class="check"><input type="checkbox" data-oob="allow_all"' + (dr.allow_all ? " checked" : "") + "> Allow all MACs (ignore allow list)</label>" +
             '<fieldset class="mac-pick"><legend>Allow MACs from inventory</legend><p class="muted">Servers that have a MAC set. Check to allow them on DHCP.</p>' + knownHTML + "</fieldset>" +
-            '<label>Additional allow MACs (not in inventory, one per line)<textarea data-oob="allow_macs_extra" rows="3" placeholder="aa:bb:cc:dd:ee:01">' + esc(dr.allow_macs_extra) + "</textarea></label>" +
-            '<label>Deny MACs (one per line)<textarea data-oob="deny_macs" rows="3">' + esc(dr.deny_macs) + "</textarea></label>" +
+            '<label>Additional allow MACs (not in inventory, one per line; wildcards e.g. fa:fb:fc:*)<textarea data-oob="allow_macs_extra" rows="3" placeholder="aa:bb:cc:dd:ee:01&#10;fa:fb:fc:*">' + esc(dr.allow_macs_extra) + "</textarea></label>" +
+            '<label>Deny MACs (one per line; wildcards e.g. fa:fb:fc:*)<textarea data-oob="deny_macs" rows="3" placeholder="aa:bb:cc:dd:ee:02&#10;fa:fb:fc:*">' + esc(dr.deny_macs) + "</textarea></label>" +
             '<label>Reservations (mac,ip per line)<textarea data-oob="reservations" rows="4" placeholder="aa:bb:cc:dd:ee:99,192.168.10.50">' + esc(dr.reservations) + "</textarea></label>" +
             '<div class="actions"><button type="submit">Save &amp; push to agent</button><button type="button" class="btn ghost" id="btn-oob-push">Push saved config only</button></div>' +
           "</form>" +
@@ -6246,8 +6247,8 @@
             var t = ev.target;
             if (!t) return;
             var k = t.getAttribute("data-oob");
-            if (k) { dr[k] = t.type === "checkbox" ? t.checked : t.value; return; }
-            if (t.classList && t.classList.contains("oob-known-cb")) { dr.selectedKnown[t.value] = t.checked; syncSelectAll(); }
+            if (k) { dr[k] = t.type === "checkbox" ? t.checked : t.value; st.dirty = true; return; }
+            if (t.classList && t.classList.contains("oob-known-cb")) { dr.selectedKnown[t.value] = t.checked; st.dirty = true; syncSelectAll(); }
           };
           form.addEventListener("input", sync);
           form.addEventListener("change", sync);
@@ -6257,7 +6258,7 @@
             showBusy("Saving & pushing OOB DHCP…");
             try {
               var res = await api("PUT", "/api/dhcp/oob", buildBody(), { returnBodyOnError: true });
-              if (res.dhcp) applyResponse(res);
+              if (res.dhcp && (res.ok || res.saved)) applyResponse(res);
               if (res.ok) Store.setBanner(res.flash || "Saved and pushed to agent", "");
               else Store.setBanner("", res.error || "Push failed");
             } catch (err) { Store.setBanner("", err.message || String(err)); }
@@ -6270,6 +6271,7 @@
           (d.known_macs || []).forEach(function (k) { dr.selectedKnown[k.mac] = on; });
           container.querySelectorAll(".oob-known-cb").forEach(function (cb) { cb.checked = on; });
           master.indeterminate = false;
+          st.dirty = true;
         });
         if ($("btn-oob-push")) $("btn-oob-push").addEventListener("click", async function () {
           Store.clearBanner(); showBusy("Pushing OOB DHCP…");
@@ -6307,7 +6309,7 @@
       api("GET", "/api/dhcp/oob")
         .then(function (data) {
           if (!mounted) return;
-          if (!st.loaded || !st.draft) applyResponse(data);
+          if (!st.loaded || !st.draft || !st.dirty) applyResponse(data);
           else {
             // Preserve unsaved form edits while refreshing live agent status & leases!
             st.data = data;
@@ -6580,8 +6582,8 @@
           "</div>" +
           '<fieldset class="mac-pick host-nic-pick"><legend>Host NICs from inventory → allow + reserved IP</legend><p class="muted">Inventory NICs for allow/reserve. Live leases without inventory appear under <strong>Leases without inventory</strong>.</p>' + groupsHTML + "</fieldset>" +
           '<div class="stack narrow">' +
-            '<label>Additional allow MACs (not in inventory, one per line)<textarea data-dd="allow_macs_extra" rows="3" placeholder="aa:bb:cc:dd:ee:01">' + esc(dr.allow_macs_extra) + "</textarea></label>" +
-            '<label>Deny MACs (one per line)<textarea data-dd="deny_macs" rows="3">' + esc(dr.deny_macs) + "</textarea></label>" +
+            '<label>Additional allow MACs (not in inventory, one per line; wildcards e.g. fa:fb:fc:*)<textarea data-dd="allow_macs_extra" rows="3" placeholder="aa:bb:cc:dd:ee:01&#10;fa:fb:fc:*">' + esc(dr.allow_macs_extra) + "</textarea></label>" +
+            '<label>Deny MACs (one per line; wildcards e.g. fa:fb:fc:*)<textarea data-dd="deny_macs" rows="3" placeholder="aa:bb:cc:dd:ee:02&#10;fa:fb:fc:*">' + esc(dr.deny_macs) + "</textarea></label>" +
             '<label>Additional reservations (mac,ip per line — not in inventory list)<textarea data-dd="reservations" rows="3" placeholder="aa:bb:cc:dd:ee:99,10.0.0.50">' + esc(dr.reservations) + "</textarea></label>" +
             '<div class="actions"><button type="submit">Save &amp; apply</button><button type="button" class="btn ghost" id="btn-data-apply">Apply saved config only</button></div>' +
           "</div></form>" +
@@ -6662,18 +6664,20 @@
             var t = ev.target;
             if (!t) return;
             var k = t.getAttribute("data-dd");
-            if (k) { dr[k] = t.type === "checkbox" ? t.checked : t.value; return; }
-            if (t.classList && t.classList.contains("data-known-cb")) { dr.selectedKnown[t.value] = t.checked; syncDataSelectAlls(); return; }
-            if (t.classList && t.classList.contains("data-reserve-ip")) { dr.reserveByMAC[t.getAttribute("data-mac")] = t.value; return; }
+            if (k) { dr[k] = t.type === "checkbox" ? t.checked : t.value; st.dirty = true; return; }
+            if (t.classList && t.classList.contains("data-known-cb")) { dr.selectedKnown[t.value] = t.checked; st.dirty = true; syncDataSelectAlls(); return; }
+            if (t.classList && t.classList.contains("data-reserve-ip")) { dr.reserveByMAC[t.getAttribute("data-mac")] = t.value; st.dirty = true; return; }
             if (t.id === "data-mac-select-all") {
               var on = t.checked;
               container.querySelectorAll(".data-known-cb").forEach(function (cb) { cb.checked = on; dr.selectedKnown[cb.value] = on; });
+              st.dirty = true;
               syncDataSelectAlls();
               return;
             }
             if (t.classList && t.classList.contains("mac-select-server-toggle")) {
               var det = t.closest("details.host-server"), on2 = t.checked;
               if (det) det.querySelectorAll(".data-known-cb").forEach(function (cb) { cb.checked = on2; dr.selectedKnown[cb.value] = on2; });
+              st.dirty = true;
               syncDataSelectAlls();
             }
           };
@@ -6684,7 +6688,7 @@
             Store.clearBanner(); showBusy("Saving & applying Data DHCP…");
             try {
               var res = await api("PUT", "/api/dhcp/data", buildBody(), { returnBodyOnError: true });
-              if (res.dhcp) { st.data = res; st.draft = draftFromData(res); st.leases = res.leases || st.leases; st.servers = res.servers || st.servers; }
+              if (res.dhcp && (res.ok || res.saved)) { st.data = res; st.draft = draftFromData(res); st.dirty = false; st.leases = res.leases || st.leases; st.servers = res.servers || st.servers; }
               if (res.ok) Store.setBanner(res.flash || "Saved and applied on this host", "");
               else Store.setBanner("", res.error || "Apply failed");
               render();
@@ -6696,7 +6700,7 @@
           Store.clearBanner(); showBusy("Applying Data DHCP…");
           try {
             var res = await api("POST", "/api/dhcp/data/apply", null, { returnBodyOnError: true });
-            if (res.dhcp) { st.data = res; st.draft = draftFromData(res); }
+            if (res.dhcp) { st.data = res; st.draft = draftFromData(res); st.dirty = false; }
             if (res.ok) Store.setBanner(res.flash || "Applied on this host", "");
             else Store.setBanner("", res.error || "Apply failed");
             render();
@@ -6721,7 +6725,7 @@
           if (!mounted) return;
           st.loaded = true;
           st.data = data;
-          if (!st.draft) st.draft = draftFromData(data);
+          if (!st.draft || !st.dirty) { st.draft = draftFromData(data); st.dirty = false; }
           st.leases = data.leases || [];
           st.servers = data.servers || [];
           var ws = parseInt(data.agent_watch_seconds, 10);

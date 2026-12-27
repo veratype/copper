@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -600,6 +601,11 @@ func (s *Server) handleAPIServerSyncAction(w http.ResponseWriter, r *http.Reques
 	fetchedAt := ""
 	warn := ""
 	if persist {
+		if kind == "inventory" {
+			if prev, gerr := s.store.GetSnapshot(srv.ID, kind); gerr == nil && prev != nil {
+				formatted = preserveClaimedNICsIntoInventory(prev.Payload, formatted)
+			}
+		}
 		if err := s.store.SaveSnapshot(srv.ID, kind, formatted); err != nil {
 			warn = "inventory ok but failed to cache: " + err.Error()
 		} else {
@@ -1089,6 +1095,17 @@ type apiDHCPFormBody struct {
 }
 
 func dhcpConfigFromAPIBody(b apiDHCPFormBody, withPXE bool) copper_dhcp.Config {
+	cfg, _, _ := parseDHCPAPIBodyLoose(b, withPXE)
+	return cfg
+}
+
+// parseDHCPAPIBody validates and parses OOB/Data DHCP form input.
+// Unlike the old silent-skip parser, any malformed MAC rule or reservation line
+// returns a clear error so user input is never silently wiped on save.
+// Textarea entries are also returned in extras so they remain visible in the
+// "Additional allow MACs" and "Additional reservations" boxes even after a MAC
+// gets a lease or enters inventory.
+func parseDHCPAPIBody(b apiDHCPFormBody, withPXE bool) (copper_dhcp.Config, store.DHCPFormExtras, error) {
 	cfg := copper_dhcp.Config{
 		Enabled:    b.Enabled,
 		Interface:  strings.TrimSpace(b.Interface),
@@ -1111,55 +1128,158 @@ func dhcpConfigFromAPIBody(b apiDHCPFormBody, withPXE bool) copper_dhcp.Config {
 			cfg.DNS = append(cfg.DNS, part)
 		}
 	}
-	seen := map[string]struct{}{}
-	addMAC := func(raw string) {
-		mac, err := normalizeMACInput(raw)
-		if err != nil || mac == "" {
-			return
-		}
-		key := strings.ToLower(mac)
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		cfg.AllowMACs = append(cfg.AllowMACs, mac)
-	}
-	for _, m := range b.AllowMACKnown {
-		addMAC(m)
-	}
-	for _, m := range splitLines(b.AllowMACsExtra) {
-		addMAC(m)
-	}
-	cfg.DenyMACs = splitLines(b.DenyMACs)
 
-	seenRes := map[string]struct{}{}
-	addReservation := func(macRaw, ip string) {
-		mac, err := normalizeMACInput(macRaw)
-		ip = strings.TrimSpace(ip)
-		if err != nil || mac == "" || ip == "" {
+	var extras store.DHCPFormExtras
+	seenAllow := map[string]struct{}{}
+	addAllow := func(val string) {
+		key := strings.ToLower(val)
+		if _, ok := seenAllow[key]; ok {
 			return
 		}
+		seenAllow[key] = struct{}{}
+		cfg.AllowMACs = append(cfg.AllowMACs, val)
+	}
+
+	for _, m := range b.AllowMACKnown {
+		mac, err := normalizeMACInput(m)
+		if err != nil || mac == "" {
+			continue
+		}
+		addAllow(mac)
+	}
+
+	seenExtraAllow := map[string]struct{}{}
+	for _, raw := range splitLines(b.AllowMACsExtra) {
+		canon, _, err := copper_dhcp.NormalizeMACRule(raw)
+		if err != nil {
+			return cfg, extras, fmt.Errorf("additional allow MACs: %w", err)
+		}
+		key := strings.ToLower(canon)
+		if _, dup := seenExtraAllow[key]; !dup {
+			seenExtraAllow[key] = struct{}{}
+			extras.AllowMACs = append(extras.AllowMACs, canon)
+		}
+		addAllow(canon)
+	}
+
+	seenDeny := map[string]struct{}{}
+	for _, raw := range splitLines(b.DenyMACs) {
+		canon, _, err := copper_dhcp.NormalizeMACRule(raw)
+		if err != nil {
+			return cfg, extras, fmt.Errorf("deny MACs: %w", err)
+		}
+		key := strings.ToLower(canon)
+		if _, dup := seenDeny[key]; dup {
+			continue
+		}
+		seenDeny[key] = struct{}{}
+		cfg.DenyMACs = append(cfg.DenyMACs, canon)
+	}
+
+	// Parse explicit textarea reservations FIRST so user edits in the
+	// "Additional reservations" / "Reservations" box always win over inline pairs.
+	seenRes := map[string]struct{}{}
+	for _, line := range splitLines(b.Reservations) {
+		macRaw, ipRaw, ok := strings.Cut(line, ",")
+		if !ok {
+			return cfg, extras, fmt.Errorf("reservations: %q must be formatted as mac,ip", line)
+		}
+		mac, err := normalizeMACInput(macRaw)
+		if err != nil || mac == "" {
+			return cfg, extras, fmt.Errorf("reservations: invalid MAC in %q", line)
+		}
+		ipStr := strings.TrimSpace(ipRaw)
+		ip := net.ParseIP(ipStr)
+		if ip == nil || ip.To4() == nil {
+			return cfg, extras, fmt.Errorf("reservations: invalid IPv4 %q for %s", ipStr, mac)
+		}
+		ipCanon := ip.To4().String()
 		key := strings.ToLower(mac)
-		if _, ok := seenRes[key]; ok {
-			return
+		if _, dup := seenRes[key]; dup {
+			continue
 		}
 		seenRes[key] = struct{}{}
-		cfg.Reservations = append(cfg.Reservations, copper_dhcp.Reservation{MAC: mac, IP: ip})
-		addMAC(mac)
+		r := copper_dhcp.Reservation{MAC: mac, IP: ipCanon}
+		extras.Reservations = append(extras.Reservations, r)
+		cfg.Reservations = append(cfg.Reservations, r)
 	}
+
 	if withPXE {
 		for _, rp := range b.ReservePairs {
-			addReservation(rp.MAC, rp.IP)
+			ipStr := strings.TrimSpace(rp.IP)
+			if ipStr == "" {
+				continue
+			}
+			mac, err := normalizeMACInput(rp.MAC)
+			if err != nil || mac == "" {
+				return cfg, extras, fmt.Errorf("reservations: invalid MAC %q", rp.MAC)
+			}
+			ip := net.ParseIP(ipStr)
+			if ip == nil || ip.To4() == nil {
+				return cfg, extras, fmt.Errorf("reservations: invalid IPv4 %q for %s", ipStr, mac)
+			}
+			ipCanon := ip.To4().String()
+			key := strings.ToLower(mac)
+			if _, dup := seenRes[key]; dup {
+				continue
+			}
+			seenRes[key] = struct{}{}
+			cfg.Reservations = append(cfg.Reservations, copper_dhcp.Reservation{MAC: mac, IP: ipCanon})
+		}
+	}
+
+	return cfg, extras, nil
+}
+
+// parseDHCPAPIBodyLoose preserves raw invalid lines for callers/tests that delegate
+// validation directly to cfg.Normalize().
+func parseDHCPAPIBodyLoose(b apiDHCPFormBody, withPXE bool) (copper_dhcp.Config, store.DHCPFormExtras, error) {
+	cfg, extras, err := parseDHCPAPIBody(b, withPXE)
+	if err == nil {
+		return cfg, extras, nil
+	}
+	// Fallback: keep raw lines so cfg.Normalize() surfaces the error.
+	cfg = copper_dhcp.Config{
+		Enabled:    b.Enabled,
+		Interface:  strings.TrimSpace(b.Interface),
+		Listen:     strings.TrimSpace(b.Listen),
+		ServerIP:   strings.TrimSpace(b.ServerIP),
+		SubnetCIDR: strings.TrimSpace(b.Subnet),
+		RangeStart: strings.TrimSpace(b.RangeStart),
+		RangeEnd:   strings.TrimSpace(b.RangeEnd),
+		Gateway:    strings.TrimSpace(b.Gateway),
+		LeaseTime:  strings.TrimSpace(b.LeaseTime),
+		AllowAll:   b.AllowAll,
+	}
+	if withPXE {
+		cfg.NextServer = strings.TrimSpace(b.NextServer)
+		cfg.BootFile = strings.TrimSpace(b.BootFile)
+	}
+	for _, m := range b.AllowMACKnown {
+		if mac, merr := normalizeMACInput(m); merr == nil && mac != "" {
+			cfg.AllowMACs = append(cfg.AllowMACs, mac)
+		}
+	}
+	for _, raw := range splitLines(b.AllowMACsExtra) {
+		if canon, _, merr := copper_dhcp.NormalizeMACRule(raw); merr == nil {
+			cfg.AllowMACs = append(cfg.AllowMACs, canon)
+		} else {
+			cfg.AllowMACs = append(cfg.AllowMACs, raw)
+		}
+	}
+	for _, raw := range splitLines(b.DenyMACs) {
+		if canon, _, merr := copper_dhcp.NormalizeMACRule(raw); merr == nil {
+			cfg.DenyMACs = append(cfg.DenyMACs, canon)
+		} else {
+			cfg.DenyMACs = append(cfg.DenyMACs, raw)
 		}
 	}
 	for _, line := range splitLines(b.Reservations) {
-		mac, ip, ok := strings.Cut(line, ",")
-		if !ok {
-			continue
+		if macRaw, ipRaw, ok := strings.Cut(line, ","); ok {
+			cfg.Reservations = append(cfg.Reservations, copper_dhcp.Reservation{MAC: strings.TrimSpace(macRaw), IP: strings.TrimSpace(ipRaw)})
 		}
-		addReservation(mac, ip)
 	}
-	return cfg
+	return cfg, extras, err
 }
 
 func (s *Server) oobDHCPPayload() map[string]any {
@@ -1200,24 +1320,40 @@ func (s *Server) handleAPIDHCPOOBGet(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleAPIDHCPOOBSave(w http.ResponseWriter, r *http.Request) {
 	var body apiDHCPFormBody
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
-		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "saved": false, "error": "invalid JSON: " + err.Error()})
 		return
 	}
-	cfg := dhcpConfigFromAPIBody(body, false)
+	cfg, extras, err := parseDHCPAPIBody(body, false)
+	if err != nil {
+		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "saved": false, "error": err.Error()})
+		return
+	}
 	cfg.NextServer = ""
 	cfg.BootFile = ""
+	if cfg.Enabled {
+		if _, err := cfg.Normalize(); err != nil {
+			s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "saved": false, "error": err.Error()})
+			return
+		}
+	}
 	if err := s.store.SaveAgentDHCPConfig(cfg); err != nil {
-		s.writeAPIJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		s.writeAPIJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "saved": false, "error": err.Error()})
+		return
+	}
+	if err := s.store.SaveAgentDHCPExtras(extras); err != nil {
+		s.writeAPIJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "saved": false, "error": err.Error()})
 		return
 	}
 	if err := s.pushDHCP(cfg); err != nil {
 		out := s.oobDHCPPayload()
 		out["ok"] = false
+		out["saved"] = true
 		out["error"] = err.Error()
 		s.writeAPIJSON(w, http.StatusBadGateway, out)
 		return
 	}
 	out := s.oobDHCPPayload()
+	out["saved"] = true
 	out["flash"] = "Saved and pushed to agent"
 	s.writeAPIJSON(w, http.StatusOK, out)
 }
@@ -1315,22 +1451,38 @@ func (s *Server) handleAPIDHCPDataGet(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleAPIDHCPDataSave(w http.ResponseWriter, r *http.Request) {
 	var body apiDHCPFormBody
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&body); err != nil {
-		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON: " + err.Error()})
+		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "saved": false, "error": "invalid JSON: " + err.Error()})
 		return
 	}
-	cfg := dhcpConfigFromAPIBody(body, true)
+	cfg, extras, err := parseDHCPAPIBody(body, true)
+	if err != nil {
+		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "saved": false, "error": err.Error()})
+		return
+	}
+	if cfg.Enabled {
+		if _, err := cfg.Normalize(); err != nil {
+			s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "saved": false, "error": err.Error()})
+			return
+		}
+	}
 	if err := s.store.SaveLocalDHCPConfig(cfg); err != nil {
-		s.writeAPIJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		s.writeAPIJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "saved": false, "error": err.Error()})
+		return
+	}
+	if err := s.store.SaveLocalDHCPExtras(extras); err != nil {
+		s.writeAPIJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "saved": false, "error": err.Error()})
 		return
 	}
 	if err := s.applyLocalDHCP(cfg); err != nil {
 		out := s.dataDHCPPayload()
 		out["ok"] = false
+		out["saved"] = true
 		out["error"] = err.Error()
 		s.writeAPIJSON(w, http.StatusConflict, out)
 		return
 	}
 	out := s.dataDHCPPayload()
+	out["saved"] = true
 	out["flash"] = "Saved and applied on this host"
 	s.writeAPIJSON(w, http.StatusOK, out)
 }

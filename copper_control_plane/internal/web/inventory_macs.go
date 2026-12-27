@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 )
 
@@ -100,14 +101,18 @@ func parseInventoryHostNICs(payload string) (hardware string, nics []rawInvNIC) 
 		}
 	}
 
+	bmcMACs := collectBMCMACsFromJSON(payload)
 	seen := map[string]struct{}{}
 	add := func(raw, name, id string) {
-		mac, err := normalizeMACInput(raw)
-		if err != nil || mac == "" || isZeroMAC(mac) {
+		mac, ok := normalizeHostEthernetMAC(raw)
+		if !ok {
 			return
 		}
 		key := strings.ToLower(mac)
-		if _, ok := seen[key]; ok {
+		if _, isBMC := bmcMACs[key]; isBMC {
+			return
+		}
+		if _, dup := seen[key]; dup {
 			return
 		}
 		seen[key] = struct{}{}
@@ -128,9 +133,104 @@ func parseInventoryHostNICs(payload string) (hardware string, nics []rawInvNIC) 
 	return hardware, nics
 }
 
-// collectHostMACsFromJSON walks the inventory document and returns every
-// distinct non-zero MAC-shaped string under the host/system plane.
-// The "bmc" subtree is skipped so iLO/iDRAC MACs never get treated as data NICs.
+// normalizeHostEthernetMAC accepts only a 48-bit non-zero, non-broadcast,
+// non-multicast IEEE 802 MAC. Rejects 8-byte SAS WWNs / EUI-64, 20-byte
+// InfiniBand, broadcast, standard L2 multicast, and all-zero MACs.
+func normalizeHostEthernetMAC(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	hw, err := net.ParseMAC(s)
+	if err != nil || len(hw) != 6 {
+		return "", false
+	}
+	allZero, allFF := true, true
+	for _, b := range hw {
+		if b != 0 {
+			allZero = false
+		}
+		if b != 0xff {
+			allFF = false
+		}
+	}
+	if allZero || allFF {
+		return "", false
+	}
+	// Standard L2 multicast prefixes (IPv4 mcast 01:00:5e, STP/LLDP 01:80:c2, IPv6 mcast 33:33).
+	if (hw[0] == 0x01 && hw[1] == 0x00 && hw[2] == 0x5e) ||
+		(hw[0] == 0x01 && hw[1] == 0x80 && hw[2] == 0xc2) ||
+		(hw[0] == 0x33 && hw[1] == 0x33) {
+		return "", false
+	}
+	return strings.ToLower(hw.String()), true
+}
+
+// collectBMCMACsFromJSON extracts all 48-bit MACs under the "bmc" subtree so
+// defense-in-depth filtering can exclude OOB/BMC MACs even if they leaked into
+// network[] or pcie[] in an older inventory snapshot.
+func collectBMCMACsFromJSON(payload string) map[string]struct{} {
+	out := map[string]struct{}{}
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
+		return out
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(payload), &root); err != nil {
+		return out
+	}
+	var bmcNode any
+	for k, v := range root {
+		if strings.EqualFold(strings.TrimSpace(k), "bmc") {
+			bmcNode = v
+			break
+		}
+	}
+	if bmcNode == nil {
+		return out
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for _, child := range x {
+				walk(child)
+			}
+		case []any:
+			for _, child := range x {
+				walk(child)
+			}
+		case string:
+			if mac, ok := normalizeHostEthernetMAC(x); ok {
+				out[mac] = struct{}{}
+			}
+		}
+	}
+	walk(bmcNode)
+	return out
+}
+
+// nonHostNICInventoryKeys are top-level inventory subtrees that never contain
+// host data-plane NIC MACs (skipping them avoids treating drive WWNs, serials,
+// or OOB/BMC addresses as data NICs).
+var nonHostNICInventoryKeys = map[string]struct{}{
+	"bmc":     {},
+	"storage": {},
+	"cpu":     {},
+	"ram":     {},
+	"psu":     {},
+	"fans":    {},
+	"gpu":     {},
+	"system":  {},
+	"chassis": {},
+	"counts":  {},
+}
+
+// collectHostMACsFromJSON walks the host-network portions of the inventory
+// document and returns every distinct 48-bit unicast non-zero MAC.
+// The "bmc" subtree (and non-network hardware subtrees like storage/cpu/ram)
+// are skipped, and any MAC listed under "bmc" is excluded even if duplicated
+// elsewhere in the snapshot.
 func collectHostMACsFromJSON(payload string) []string {
 	payload = strings.TrimSpace(payload)
 	if payload == "" {
@@ -140,37 +240,45 @@ func collectHostMACsFromJSON(payload string) []string {
 	if err := json.Unmarshal([]byte(payload), &root); err != nil {
 		return nil
 	}
+	bmcMACs := collectBMCMACsFromJSON(payload)
 	seen := map[string]struct{}{}
 	var out []string
-	var walk func(v any)
-	walk = func(v any) {
+	var walk func(v any, topLevel bool)
+	walk = func(v any, topLevel bool) {
 		switch x := v.(type) {
 		case map[string]any:
 			for k, child := range x {
-				// OOB / BMC plane — never use for data-NIC ↔ server mapping.
-				if strings.EqualFold(strings.TrimSpace(k), "bmc") {
+				lk := strings.ToLower(strings.TrimSpace(k))
+				if lk == "bmc" {
 					continue
 				}
-				walk(child)
+				if topLevel {
+					if _, skip := nonHostNICInventoryKeys[lk]; skip {
+						continue
+					}
+				}
+				walk(child, false)
 			}
 		case []any:
 			for _, child := range x {
-				walk(child)
+				walk(child, false)
 			}
 		case string:
-			mac, err := normalizeMACInput(x)
-			if err != nil || mac == "" || isZeroMAC(mac) {
+			mac, ok := normalizeHostEthernetMAC(x)
+			if !ok {
 				return
 			}
-			key := strings.ToLower(mac)
-			if _, ok := seen[key]; ok {
+			if _, isBMC := bmcMACs[mac]; isBMC {
 				return
 			}
-			seen[key] = struct{}{}
+			if _, dup := seen[mac]; dup {
+				return
+			}
+			seen[mac] = struct{}{}
 			out = append(out, mac)
 		}
 	}
-	walk(root)
+	walk(root, true)
 	return out
 }
 

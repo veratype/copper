@@ -39,6 +39,10 @@ type Server struct {
 	indexHTML []byte // pre-rendered single-page application shell
 	watch     agentWatchState
 
+	// claimMatchMu serializes matchLiveHostToServer + markClaimTaken across
+	// concurrent Resolve jobs (ServerID=0) so two leases cannot race onto the same host.
+	claimMatchMu sync.Mutex
+
 	// claimTakenMu guards claimTakenByIP: serverID → lease IP that already
 	// claimed that baremetal during Resolve. Other orphan leases omit those
 	// servers from the candidate search list (1 IP ↔ 1 baremetal per wave).
@@ -786,10 +790,26 @@ func leaseRowsFromAgent(raw map[string]any) []leaseRow {
 func (s *Server) fillDHCPFormTexts(data *pageData) {
 	s.fillDHCPCommonTexts(data)
 
+	var extras store.DHCPFormExtras
+	if s.store != nil {
+		extras, _ = s.store.GetAgentDHCPExtras()
+	}
+	extraAllowSet := map[string]struct{}{}
+	for _, m := range extras.AllowMACs {
+		if canon, _, err := copper_dhcp.NormalizeMACRule(m); err == nil {
+			extraAllowSet[strings.ToLower(canon)] = struct{}{}
+		}
+	}
+
 	selected := map[string]struct{}{}
+	activeAllowRules := map[string]struct{}{}
 	for _, m := range data.DHCP.AllowMACs {
-		if k, err := normalizeMACInput(m); err == nil && k != "" {
-			selected[strings.ToLower(k)] = struct{}{}
+		if canon, isWild, err := copper_dhcp.NormalizeMACRule(m); err == nil {
+			key := strings.ToLower(canon)
+			activeAllowRules[key] = struct{}{}
+			if !isWild {
+				selected[key] = struct{}{}
+			}
 		}
 	}
 
@@ -803,23 +823,48 @@ func (s *Server) fillDHCPFormTexts(data *pageData) {
 		}
 		key := strings.ToLower(mac)
 		knownKeys[key] = struct{}{}
-		_, ok := selected[key]
+		_, inAllow := selected[key]
+		_, inExtra := extraAllowSet[key]
 		data.KnownMACs = append(data.KnownMACs, knownMAC{
 			Name:     srv.Name,
 			MAC:      mac,
-			Selected: ok,
+			Selected: inAllow && !inExtra,
 		})
 	}
 
+	// Keep every rule the admin typed into "Additional allow MACs" even if that
+	// MAC later appears in server inventory (e.g. after OOB DHCP sync).
 	var extra []string
+	emitted := map[string]struct{}{}
+	emitAllow := func(val string) {
+		key := strings.ToLower(val)
+		if _, dup := emitted[key]; dup {
+			return
+		}
+		emitted[key] = struct{}{}
+		extra = append(extra, val)
+	}
+	for _, m := range extras.AllowMACs {
+		if canon, _, err := copper_dhcp.NormalizeMACRule(m); err == nil {
+			if _, ok := activeAllowRules[strings.ToLower(canon)]; ok {
+				emitAllow(canon)
+			}
+		}
+	}
 	for _, m := range data.DHCP.AllowMACs {
-		mac, err := normalizeMACInput(m)
-		if err != nil || mac == "" {
+		canon, isWild, err := copper_dhcp.NormalizeMACRule(m)
+		if err != nil {
+			if raw := strings.TrimSpace(m); raw != "" {
+				emitAllow(raw)
+			}
 			continue
 		}
-		if _, known := knownKeys[strings.ToLower(mac)]; !known {
-			extra = append(extra, mac)
+		if !isWild {
+			if _, known := knownKeys[strings.ToLower(canon)]; known {
+				continue
+			}
 		}
+		emitAllow(canon)
 	}
 	data.AllowMACsText = strings.Join(extra, "\n")
 }
@@ -828,16 +873,42 @@ func (s *Server) fillDHCPFormTexts(data *pageData) {
 // Redfish inventory, binding live lease IPs so admins can find who got what.
 // Live leases whose MACs are not in inventory are appended as their own group
 // so every handed-out IP is visible without Probe/Inventory.
+//
+// Entries explicitly typed into "Additional allow MACs" or "Additional reservations"
+// (stored in local DHCP form extras) are ALWAYS preserved in those textareas even
+// when a MAC gets an active lease or is later discovered by inventory.
 func (s *Server) fillDataDHCPFormTexts(data *pageData, hostNICs []inventoryNIC, leaseByMAC map[string]string) {
 	s.fillDHCPCommonTexts(data)
 	if leaseByMAC == nil {
 		leaseByMAC = map[string]string{}
 	}
 
+	var extras store.DHCPFormExtras
+	if s.store != nil {
+		extras, _ = s.store.GetLocalDHCPExtras()
+	}
+	extraAllowSet := map[string]struct{}{}
+	for _, m := range extras.AllowMACs {
+		if canon, _, err := copper_dhcp.NormalizeMACRule(m); err == nil {
+			extraAllowSet[strings.ToLower(canon)] = struct{}{}
+		}
+	}
+	extraResSet := map[string]struct{}{}
+	for _, r := range extras.Reservations {
+		if mac, err := normalizeMACInput(r.MAC); err == nil && mac != "" {
+			extraResSet[strings.ToLower(mac)] = struct{}{}
+		}
+	}
+
 	selected := map[string]struct{}{}
+	activeAllowRules := map[string]struct{}{}
 	for _, m := range data.DHCP.AllowMACs {
-		if k, err := normalizeMACInput(m); err == nil && k != "" {
-			selected[strings.ToLower(k)] = struct{}{}
+		if canon, isWild, err := copper_dhcp.NormalizeMACRule(m); err == nil {
+			key := strings.ToLower(canon)
+			activeAllowRules[key] = struct{}{}
+			if !isWild {
+				selected[key] = struct{}{}
+			}
 		}
 	}
 	reserveByMAC := map[string]string{}
@@ -851,11 +922,14 @@ func (s *Server) fillDataDHCPFormTexts(data *pageData, hostNICs []inventoryNIC, 
 
 	order := make([]int64, 0)
 	byID := map[int64]*hostServerGroup{}
-	knownKeys := map[string]struct{}{}
+	// inventoryKeys holds ONLY real inventory server host NICs (never ephemeral
+	// orphan leases) so arriving/expiring leases never steal entries out of the
+	// Additional allow MACs / Additional reservations textareas.
+	inventoryKeys := map[string]struct{}{}
 
 	for _, n := range hostNICs {
 		key := strings.ToLower(n.MAC)
-		knownKeys[key] = struct{}{}
+		inventoryKeys[key] = struct{}{}
 		g, ok := byID[n.ServerID]
 		if !ok {
 			g = &hostServerGroup{
@@ -866,13 +940,19 @@ func (s *Server) fillDataDHCPFormTexts(data *pageData, hostNICs []inventoryNIC, 
 			byID[n.ServerID] = g
 			order = append(order, n.ServerID)
 		}
-		_, sel := selected[key]
+		_, inAllow := selected[key]
+		_, inExtraAllow := extraAllowSet[key]
+		sel := inAllow && !inExtraAllow
+		resIP := reserveByMAC[key]
+		if _, inExtraRes := extraResSet[key]; inExtraRes {
+			resIP = ""
+		}
 		leaseIP := leaseByMAC[key]
 		row := hostNICRow{
 			MAC:       n.MAC,
 			NIC:       n.NICName,
 			Selected:  sel,
-			ReserveIP: reserveByMAC[key],
+			ReserveIP: resIP,
 			LeaseIP:   leaseIP,
 			HasLease:  leaseIP != "",
 		}
@@ -910,7 +990,7 @@ func (s *Server) fillDataDHCPFormTexts(data *pageData, hostNICs []inventoryNIC, 
 
 	orphanKeys := make([]string, 0)
 	for key := range leaseByMAC {
-		if _, ok := knownKeys[key]; !ok {
+		if _, ok := inventoryKeys[key]; !ok {
 			orphanKeys = append(orphanKeys, key)
 		}
 	}
@@ -924,12 +1004,18 @@ func (s *Server) fillDataDHCPFormTexts(data *pageData, hostNICs []inventoryNIC, 
 		}
 		ips := make([]string, 0, len(orphanKeys))
 		for _, key := range orphanKeys {
-			_, sel := selected[key]
+			_, inAllow := selected[key]
+			_, inExtraAllow := extraAllowSet[key]
+			sel := inAllow && !inExtraAllow
+			resIP := reserveByMAC[key]
+			if _, inExtraRes := extraResSet[key]; inExtraRes {
+				resIP = ""
+			}
 			leaseIP := leaseByMAC[key]
 			g.NICs = append(g.NICs, hostNICRow{
 				MAC:       key,
 				Selected:  sel,
-				ReserveIP: reserveByMAC[key],
+				ReserveIP: resIP,
 				LeaseIP:   leaseIP,
 				HasLease:  true,
 			})
@@ -939,7 +1025,6 @@ func (s *Server) fillDataDHCPFormTexts(data *pageData, hostNICs []inventoryNIC, 
 				g.AllowedCount++
 			}
 			ips = append(ips, leaseIP)
-			knownKeys[key] = struct{}{}
 		}
 		g.LeaseSummary = strings.Join(ips, ", ")
 		data.HostBoundCount++
@@ -956,25 +1041,65 @@ func (s *Server) fillDataDHCPFormTexts(data *pageData, hostNICs []inventoryNIC, 
 	data.HostServers = groups
 
 	var extra []string
+	emittedAllow := map[string]struct{}{}
+	emitAllow := func(val string) {
+		key := strings.ToLower(val)
+		if _, dup := emittedAllow[key]; dup {
+			return
+		}
+		emittedAllow[key] = struct{}{}
+		extra = append(extra, val)
+	}
+	for _, m := range extras.AllowMACs {
+		if canon, _, err := copper_dhcp.NormalizeMACRule(m); err == nil {
+			if _, ok := activeAllowRules[strings.ToLower(canon)]; ok {
+				emitAllow(canon)
+			}
+		}
+	}
 	for _, m := range data.DHCP.AllowMACs {
-		mac, err := normalizeMACInput(m)
-		if err != nil || mac == "" {
+		canon, isWild, err := copper_dhcp.NormalizeMACRule(m)
+		if err != nil {
+			if raw := strings.TrimSpace(m); raw != "" {
+				emitAllow(raw)
+			}
 			continue
 		}
-		if _, known := knownKeys[strings.ToLower(mac)]; !known {
-			extra = append(extra, mac)
+		if !isWild {
+			if _, known := inventoryKeys[strings.ToLower(canon)]; known {
+				continue
+			}
 		}
+		emitAllow(canon)
 	}
 	data.AllowMACsText = strings.Join(extra, "\n")
 
 	var resExtra []string
+	emittedRes := map[string]struct{}{}
+	emitRes := func(mac, ip string) {
+		key := strings.ToLower(mac)
+		if _, dup := emittedRes[key]; dup {
+			return
+		}
+		emittedRes[key] = struct{}{}
+		resExtra = append(resExtra, mac+","+strings.TrimSpace(ip))
+	}
+	for _, r := range extras.Reservations {
+		mac, err := normalizeMACInput(r.MAC)
+		if err != nil || mac == "" {
+			continue
+		}
+		if ip, ok := reserveByMAC[strings.ToLower(mac)]; ok && ip != "" {
+			emitRes(mac, ip)
+		}
+	}
 	for _, r := range data.DHCP.Reservations {
 		mac, err := normalizeMACInput(r.MAC)
 		if err != nil || mac == "" {
 			continue
 		}
-		if _, known := knownKeys[strings.ToLower(mac)]; !known {
-			resExtra = append(resExtra, mac+","+strings.TrimSpace(r.IP))
+		if _, known := inventoryKeys[strings.ToLower(mac)]; !known {
+			emitRes(mac, r.IP)
 		}
 	}
 	data.ReservationsText = strings.Join(resExtra, "\n")
@@ -988,9 +1113,16 @@ func (s *Server) enrichDataLeasesWith(nics []inventoryNIC, data *pageData) {
 		bindings, _ = s.store.GetDataLeaseBindings()
 	}
 	hwByID := map[int64]string{}
+	nicNameByServerMAC := map[string]string{}
 	for _, n := range nics {
 		if _, ok := hwByID[n.ServerID]; !ok {
 			hwByID[n.ServerID] = n.Hardware
+		}
+		if n.NICName != "" {
+			k := fmt.Sprintf("%d|%s", n.ServerID, strings.ToLower(n.MAC))
+			if _, ok := nicNameByServerMAC[k]; !ok {
+				nicNameByServerMAC[k] = n.NICName
+			}
 		}
 	}
 	for i := range data.Leases {
@@ -1005,7 +1137,11 @@ func (s *Server) enrichDataLeasesWith(nics []inventoryNIC, data *pageData) {
 			}
 			data.Leases[i].ServerName = name
 			data.Leases[i].Hardware = hwByID[b.ServerID]
-			data.Leases[i].NIC = "manual"
+			nicName := nicNameByServerMAC[fmt.Sprintf("%d|%s", b.ServerID, macKey)]
+			if nicName == "" {
+				nicName = "manual"
+			}
+			data.Leases[i].NIC = nicName
 			continue
 		}
 		hit := lookupInventoryNIC(nics, data.Leases[i].MAC)
@@ -1068,14 +1204,42 @@ func dhcpFromForm(r *http.Request, withPXE bool) copper_dhcp.Config {
 		seen[key] = struct{}{}
 		cfg.AllowMACs = append(cfg.AllowMACs, mac)
 	}
+	addAllowRule := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		val := raw
+		if canon, _, err := copper_dhcp.NormalizeMACRule(raw); err == nil {
+			val = canon
+		}
+		key := strings.ToLower(val)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		cfg.AllowMACs = append(cfg.AllowMACs, val)
+	}
 	for _, m := range r.Form["allow_mac_known"] {
 		addMAC(m)
 	}
 	for _, m := range splitLines(r.FormValue("allow_macs_extra")) {
-		addMAC(m)
+		addAllowRule(m)
 	}
 
-	cfg.DenyMACs = splitLines(r.FormValue("deny_macs"))
+	seenDeny := map[string]struct{}{}
+	for _, m := range splitLines(r.FormValue("deny_macs")) {
+		val := m
+		if canon, _, err := copper_dhcp.NormalizeMACRule(m); err == nil {
+			val = canon
+		}
+		key := strings.ToLower(val)
+		if _, ok := seenDeny[key]; ok {
+			continue
+		}
+		seenDeny[key] = struct{}{}
+		cfg.DenyMACs = append(cfg.DenyMACs, val)
+	}
 
 	seenRes := map[string]struct{}{}
 	addReservation := func(macRaw, ip string) {

@@ -228,9 +228,9 @@ func mergeManualMACIntoInventory(payload, mac, source string) (int, string, erro
 	return 1, string(formatted), nil
 }
 
-// removeMACFromServerInventory removes network[] entries for mac (typically
-// live_os / manual). Redfish-sourced rows are also removed so the lease can
-// become unknown until Inventory is re-run.
+// removeMACFromServerInventory removes network[] entries and pcie[].mac_addresses
+// for mac (live_os / manual / Redfish) so the lease becomes unknown until
+// Inventory or Resolve/Assign is run again.
 func (s *Server) removeMACFromServerInventory(ctx context.Context, serverID int64, mac string) (bool, error) {
 	_ = ctx
 	snap, err := s.store.GetSnapshot(serverID, "inventory")
@@ -252,7 +252,7 @@ func (s *Server) removeMACFromServerInventory(ctx context.Context, serverID int6
 	}
 	key := strings.ToLower(mac)
 	kept := make([]map[string]any, 0, len(network))
-	removed := false
+	removedNet := false
 	for _, n := range network {
 		hit := false
 		for _, fld := range []string{"mac_address", "permanent_mac"} {
@@ -264,25 +264,57 @@ func (s *Server) removeMACFromServerInventory(ctx context.Context, serverID int6
 			}
 		}
 		if hit {
-			removed = true
+			removedNet = true
 			continue
 		}
 		kept = append(kept, n)
 	}
-	if !removed {
+
+	removedPCIe := false
+	if raw, ok := root["pcie"]; ok && len(raw) > 0 && string(raw) != "null" {
+		var pcie []map[string]any
+		if err := json.Unmarshal(raw, &pcie); err == nil {
+			for i := range pcie {
+				arr, ok := pcie[i]["mac_addresses"].([]any)
+				if !ok || len(arr) == 0 {
+					continue
+				}
+				keptMACs := make([]any, 0, len(arr))
+				for _, item := range arr {
+					rawStr, _ := item.(string)
+					m, nerr := normalizeMACInput(rawStr)
+					if nerr == nil && m != "" && strings.ToLower(m) == key {
+						removedPCIe = true
+						continue
+					}
+					keptMACs = append(keptMACs, item)
+				}
+				pcie[i]["mac_addresses"] = keptMACs
+			}
+			if removedPCIe {
+				if pRaw, err := json.Marshal(pcie); err == nil {
+					root["pcie"] = pRaw
+				}
+			}
+		}
+	}
+
+	if !removedNet && !removedPCIe {
 		return false, nil
 	}
-	netRaw, err := json.Marshal(kept)
-	if err != nil {
-		return false, err
-	}
-	root["network"] = netRaw
-	if raw, ok := root["counts"]; ok && len(raw) > 0 && string(raw) != "null" {
-		var counts map[string]any
-		if err := json.Unmarshal(raw, &counts); err == nil {
-			counts["network"] = len(kept)
-			if cRaw, err := json.Marshal(counts); err == nil {
-				root["counts"] = cRaw
+	if removedNet {
+		netRaw, err := json.Marshal(kept)
+		if err != nil {
+			return false, err
+		}
+		root["network"] = netRaw
+		if raw, ok := root["counts"]; ok && len(raw) > 0 && string(raw) != "null" {
+			var counts map[string]any
+			if err := json.Unmarshal(raw, &counts); err == nil {
+				counts["network"] = len(kept)
+				if cRaw, err := json.Marshal(counts); err == nil {
+					root["counts"] = cRaw
+				}
 			}
 		}
 	}

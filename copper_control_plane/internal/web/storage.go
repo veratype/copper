@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,8 +33,18 @@ func (s *Server) dataIPForServer(srv *store.Server) (ip string, mac string, err 
 		return "", "", fmt.Errorf("no Data DHCP leases — is the live OS up and Data DHCP running?")
 	}
 
-	if bindings, berr := s.store.GetDataLeaseBindings(); berr == nil {
-		for m, b := range bindings {
+	var bindings map[string]store.DataLeaseBinding
+	if s.store != nil {
+		bindings, _ = s.store.GetDataLeaseBindings()
+	}
+	if len(bindings) > 0 {
+		macs := make([]string, 0, len(bindings))
+		for m := range bindings {
+			macs = append(macs, m)
+		}
+		sort.Strings(macs)
+		for _, m := range macs {
+			b := bindings[m]
 			if b.ServerID != srv.ID {
 				continue
 			}
@@ -52,7 +63,7 @@ func (s *Server) dataIPForServer(srv *store.Server) (ip string, mac string, err 
 		return "", "", fmt.Errorf("no inventory yet — run Inventory so host NIC MACs are known")
 	}
 	_, nics := parseInventoryHostNICs(snap.Payload)
-	ip, mac = matchLeaseToInventoryNICs(nics, leaseByMAC)
+	ip, mac = matchLeaseToInventoryNICsExcludingBound(nics, leaseByMAC, bindings, srv.ID)
 	if ip == "" {
 		return "", "", fmt.Errorf("no Data DHCP lease matches this server's host NICs — mount/boot live OS first")
 	}
@@ -71,9 +82,22 @@ func (s *Server) dataIPsByServerID() map[int64]string {
 	if len(leaseByMAC) == 0 {
 		return out
 	}
-	if bindings, berr := s.store.GetDataLeaseBindings(); berr == nil {
-		for m, b := range bindings {
+	var bindings map[string]store.DataLeaseBinding
+	if s.store != nil {
+		bindings, _ = s.store.GetDataLeaseBindings()
+	}
+	if len(bindings) > 0 {
+		macs := make([]string, 0, len(bindings))
+		for m := range bindings {
+			macs = append(macs, m)
+		}
+		sort.Strings(macs)
+		for _, m := range macs {
+			b := bindings[m]
 			if b.ServerID <= 0 {
+				continue
+			}
+			if _, already := out[b.ServerID]; already {
 				continue
 			}
 			if ip := leaseByMAC[strings.ToLower(m)]; ip != "" {
@@ -94,7 +118,7 @@ func (s *Server) dataIPsByServerID() map[int64]string {
 			continue
 		}
 		_, nics := parseInventoryHostNICs(snap.Payload)
-		if ip, _ := matchLeaseToInventoryNICs(nics, leaseByMAC); ip != "" {
+		if ip, _ := matchLeaseToInventoryNICsExcludingBound(nics, leaseByMAC, bindings, srv.ID); ip != "" {
 			out[srv.ID] = ip
 		}
 	}
@@ -116,12 +140,22 @@ func leaseIPsByMAC(leases []copper_dhcp.Lease) map[string]string {
 
 // matchLeaseToInventoryNICs returns the first inventory NIC MAC that has a live lease.
 func matchLeaseToInventoryNICs(nics []rawInvNIC, leaseByMAC map[string]string) (ip, mac string) {
+	return matchLeaseToInventoryNICsExcludingBound(nics, leaseByMAC, nil, 0)
+}
+
+// matchLeaseToInventoryNICsExcludingBound skips any lease MAC that is explicitly
+// bound to a different server in data_lease_bindings, preventing two servers from
+// resolving to the same Data IP via stale inventory MACs.
+func matchLeaseToInventoryNICsExcludingBound(nics []rawInvNIC, leaseByMAC map[string]string, bindings map[string]store.DataLeaseBinding, serverID int64) (ip, mac string) {
 	for _, n := range nics {
 		m, nerr := normalizeMACInput(n.mac)
 		if nerr != nil || m == "" {
 			continue
 		}
 		key := strings.ToLower(m)
+		if b, bound := bindings[key]; bound && b.ServerID > 0 && serverID > 0 && b.ServerID != serverID {
+			continue
+		}
 		if ip := leaseByMAC[key]; ip != "" {
 			return ip, m
 		}

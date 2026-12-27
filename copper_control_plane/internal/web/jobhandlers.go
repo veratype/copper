@@ -537,7 +537,7 @@ func (s *Server) handleJobRedfishMount(ctx context.Context, job *jobs.Job, progr
 	if err != nil {
 		return err
 	}
-	progress("live-os", "claim data NICs via known/orphan DHCP leases (≤2 SSH tries per IP)")
+	progress("live-os", "claim data NICs via known/orphan DHCP leases")
 	added, claimErr := s.waitAndClaimLiveOSNICs(ctx, srv, progress)
 	if claimErr != nil {
 		// Mount/reboot already succeeded — keep job green but surface the miss.
@@ -575,6 +575,11 @@ func (s *Server) runRedfishJob(job *jobs.Job, progress jobs.Progress, kind strin
 		}
 	}
 	if persist {
+		if kind == "inventory" {
+			if prev, gerr := s.store.GetSnapshot(srv.ID, kind); gerr == nil && prev != nil {
+				formatted = preserveClaimedNICsIntoInventory(prev.Payload, formatted)
+			}
+		}
 		if err := s.store.SaveSnapshot(srv.ID, kind, formatted); err != nil {
 			return fmt.Errorf("ok but failed to cache: %w", err)
 		}

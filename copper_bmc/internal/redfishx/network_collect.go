@@ -277,8 +277,12 @@ func usableMAC(s string) string {
 			return -1
 		}
 	}, s))
-	// Require a 48-bit MAC (12 hex digits); skip WWNs / garbage / all-zero.
-	if len(compact) != 12 || strings.Trim(compact, "0") == "" {
+	// Require a 48-bit non-zero, non-broadcast, non-multicast MAC (12 hex digits);
+	// skip WWNs, InfiniBand, broadcast, and standard L2 multicast prefixes.
+	if len(compact) != 12 || strings.Trim(compact, "0") == "" || strings.Trim(compact, "f") == "" {
+		return ""
+	}
+	if strings.HasPrefix(compact, "01005e") || strings.HasPrefix(compact, "0180c2") || strings.HasPrefix(compact, "3333") {
 		return ""
 	}
 	return s
@@ -286,13 +290,26 @@ func usableMAC(s string) string {
 
 // isBMCLinkEthernet detects Redfish EthernetInterface members that are the
 // BMC↔host internal link, not a real host NIC (Supermicro Id=ToManager /
-// Managers Id=ToHost). Matching by Id keeps this vendor-safe; the display
-// Name is often the generic "Manager Ethernet Interface".
+// Managers Id=ToHost, Redfish/USB Host Interface, HPE/Dell/Lenovo USB BMC NICs).
 func isBMCLinkEthernet(id, name string) bool {
-	_ = name
 	switch strings.ToLower(strings.TrimSpace(id)) {
-	case "tomanager", "tohost":
+	case "tomanager", "tohost", "usb0", "hostinterface", "redfishhostinterface":
 		return true
+	}
+	lowName := strings.ToLower(strings.TrimSpace(name))
+	if lowName != "" {
+		for _, marker := range []string{
+			"host interface",
+			"usb nic",
+			"virtual nic",
+			"ilo virtual",
+			"idrac virtual",
+			"bmc link",
+		} {
+			if strings.Contains(lowName, marker) {
+				return true
+			}
+		}
 	}
 	return false
 }
