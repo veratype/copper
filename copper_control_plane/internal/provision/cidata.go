@@ -29,6 +29,9 @@ type Cidata struct {
 	AddressCIDR string      `json:"address_cidr,omitempty"` // static: 10.0.0.20/24
 	Gateway     string      `json:"gateway,omitempty"`
 	DNS         []string    `json:"dns,omitempty"`
+	// NTPServers is an optional list of NTP server IPs or hostnames injected via
+	// cloud-init ntp:. Empty leaves the image's default time sync unchanged.
+	NTPServers []string `json:"ntp_servers,omitempty"`
 	// GrubCmdlineExtra is appended to the image's GRUB_CMDLINE_LINUX_DEFAULT
 	// (never replaces). Empty means leave GRUB cmdline unchanged.
 	GrubCmdlineExtra string `json:"grub_cmdline_extra,omitempty"`
@@ -55,7 +58,90 @@ func (c Cidata) Normalize() Cidata {
 		}
 	}
 	out.DNS = dns
+	out.NTPServers = normalizeNTPList(out.NTPServers)
 	return out
+}
+
+// ParseNTPList splits a multiline / comma / semicolon / whitespace-separated
+// NTP server list (ignoring blank lines and # comments), deduplicates it, and
+// validates each entry as an IPv4/IPv6 address or RFC hostname/FQDN.
+func ParseNTPList(raw string) ([]string, error) {
+	list := splitNTPRaw(raw)
+	for _, s := range list {
+		if err := validateNTPServer(s); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
+}
+
+func splitNTPRaw(raw string) []string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	var out []string
+	seen := map[string]struct{}{}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Strip inline comments (# ...) if present.
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		fields := strings.FieldsFunc(line, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t'
+		})
+		for _, tok := range fields {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			key := strings.ToLower(tok)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func normalizeNTPList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	for _, item := range in {
+		for _, tok := range splitNTPRaw(item) {
+			key := strings.ToLower(tok)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func validateNTPServer(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return fmt.Errorf("empty NTP server")
+	}
+	if len(s) > 253 {
+		return fmt.Errorf("invalid NTP server %q (too long)", s)
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		return nil
+	}
+	if hostnameOK.MatchString(s) {
+		return nil
+	}
+	return fmt.Errorf("invalid NTP server %q (use an IP address or hostname/FQDN)", s)
 }
 
 func normalizeMAC(s string) string {
@@ -64,7 +150,7 @@ func normalizeMAC(s string) string {
 	return s
 }
 
-// ValidateCredentials checks username/password and GRUB extras (before per-host NIC/address expand).
+// ValidateCredentials checks username/password, NTP servers, and GRUB extras (before per-host NIC/address expand).
 func (c Cidata) ValidateCredentials() error {
 	c = c.Normalize()
 	if c.Username == "" {
@@ -72,6 +158,11 @@ func (c Cidata) ValidateCredentials() error {
 	}
 	if c.Password == "" {
 		return fmt.Errorf("password is required")
+	}
+	for _, s := range c.NTPServers {
+		if err := validateNTPServer(s); err != nil {
+			return err
+		}
 	}
 	if err := validateGrubCmdlineExtra(c.GrubCmdlineExtra); err != nil {
 		return err
@@ -115,7 +206,31 @@ func (c Cidata) Validate() error {
 	return nil
 }
 
-// UserData returns cloud-config YAML (users/hostname only — network is NetworkConfig).
+// NTPUserDataBlock renders the cloud-init ntp: YAML section (empty if no NTP servers configured).
+// client defaults to "auto"; buildInjectScript resolves "auto" to the daemon installed in the
+// target rootfs (chrony or systemd-timesyncd) when detected.
+func (c Cidata) NTPUserDataBlock(client string) string {
+	c = c.Normalize()
+	if len(c.NTPServers) == 0 {
+		return ""
+	}
+	client = strings.TrimSpace(client)
+	if client == "" {
+		client = "auto"
+	}
+	var b strings.Builder
+	b.WriteString("ntp:\n")
+	b.WriteString("  enabled: true\n")
+	b.WriteString("  ntp_client: " + yamlStr(client) + "\n")
+	b.WriteString("  pools: []\n")
+	b.WriteString("  servers:\n")
+	for _, s := range c.NTPServers {
+		b.WriteString("    - " + yamlStr(s) + "\n")
+	}
+	return b.String()
+}
+
+// UserData returns cloud-config YAML (users/hostname/optional NTP — network is NetworkConfig).
 func (c Cidata) UserData() string {
 	c = c.Normalize()
 	var b strings.Builder
@@ -134,6 +249,9 @@ func (c Cidata) UserData() string {
 	b.WriteString("    " + c.Username + ":" + c.Password + "\n")
 	b.WriteString("  expire: false\n")
 	b.WriteString("ssh_pwauth: true\n")
+	if ntpBlock := c.NTPUserDataBlock("auto"); ntpBlock != "" {
+		b.WriteString(ntpBlock)
+	}
 	return b.String()
 }
 

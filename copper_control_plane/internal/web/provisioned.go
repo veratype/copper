@@ -5,6 +5,8 @@ import (
 	"net"
 	"regexp"
 	"strings"
+
+	"copper_control_plane/internal/provision"
 )
 
 // Single DNS label or dotted FQDN (no braces/spaces) — matches deploy cidata intent.
@@ -15,9 +17,10 @@ type provisionedFields struct {
 	IPCIDR   string
 	GW       string
 	DNS      string // normalized comma+space joined
+	NTP      string // normalized comma+space joined
 }
 
-func parseProvisionedForm(hostname, ipCIDR, gw, dnsJoined string) (provisionedFields, error) {
+func parseProvisionedForm(hostname, ipCIDR, gw, dnsJoined, ntpRaw string) (provisionedFields, error) {
 	out := provisionedFields{
 		Hostname: strings.TrimSpace(hostname),
 		IPCIDR:   strings.TrimSpace(ipCIDR),
@@ -59,6 +62,11 @@ func parseProvisionedForm(hostname, ipCIDR, gw, dnsJoined string) (provisionedFi
 		dns = append(dns, ip.To4().String())
 	}
 	out.DNS = strings.Join(dns, ", ")
+	ntpList, err := provision.ParseNTPList(ntpRaw)
+	if err != nil {
+		return out, fmt.Errorf("invalid provisioned NTP: %w", err)
+	}
+	out.NTP = strings.Join(ntpList, ", ")
 	return out, nil
 }
 

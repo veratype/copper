@@ -400,6 +400,13 @@ exit 0
 	for _, line := range strings.Split(strings.TrimSpace(netCfg), "\n") {
 		progress("cidata", "network-config| "+line)
 	}
+	if ntpBlock := req.Cidata.NTPUserDataBlock("auto"); ntpBlock != "" {
+		for _, line := range strings.Split(strings.TrimSpace(ntpBlock), "\n") {
+			progress("cidata", "ntp| "+line)
+		}
+	} else {
+		progress("cidata", "ntp| (none configured — image defaults unchanged)")
+	}
 	inject := buildInjectScript(req.TargetDisk, userData, metaData, netCfg, netplanCfg, expectSHA, expectSize)
 	out, err = storage.RunSSHRetry(ctx, h.IP, h.Creds, "sudo -n bash -lc "+storage.ShellQuote(inject), 3)
 	logLines(progress, "cidata", out)
@@ -609,7 +616,7 @@ rm -f "$TMP/mnt/var/lib/dbus/machine-id" 2>/dev/null || true
 SEED="$TMP/mnt/var/lib/cloud/seed/nocloud"
 SEED_NET="$TMP/mnt/var/lib/cloud/seed/nocloud-net"
 mkdir -p "$SEED" "$SEED_NET" "$TMP/mnt/etc/cloud/cloud.cfg.d" "$TMP/mnt/etc/netplan" "$TMP/mnt/var/lib/cloud"
-
+%s
 # NoCloud seed — cloud-init reads these on first boot.
 cp -f "$TMP/seed/user-data" "$SEED/user-data"
 cp -f "$TMP/seed/meta-data" "$SEED/meta-data"
@@ -618,6 +625,12 @@ cp -f "$TMP/seed/network-config" "$SEED/network-config"
 cp -f "$TMP/seed/user-data" "$SEED_NET/user-data"
 cp -f "$TMP/seed/meta-data" "$SEED_NET/meta-data"
 cp -f "$TMP/seed/network-config" "$SEED_NET/network-config"
+
+if grep -q '^ntp:' "$SEED/user-data"; then
+  echo "--- contents $SEED/user-data (ntp section) ---"
+  awk '/^ntp:/{p=1; print; next} p && /^[^[:space:]]/{p=0} p{print}' "$SEED/user-data"
+  echo "NTP_OK client=$NTP_CLIENT_FINAL"
+fi
 
 printf 'datasource_list: [ NoCloud, None ]\n' > "$TMP/mnt/etc/cloud/cloud.cfg.d/90_copper_datasource.cfg"
 
@@ -668,7 +681,87 @@ echo "CIDATA_OK root=$ROOT network-config=ok cleaned=1"
 		storage.ShellQuote(strings.ToLower(strings.TrimSpace(imageSHA))),
 		storage.ShellQuote(fmt.Sprintf("%d", imageSize)),
 		storage.ShellQuote(b64(userData)), storage.ShellQuote(b64(metaData)),
-		storage.ShellQuote(b64(networkConfig)), storage.ShellQuote(b64(netplanConfig)))
+		storage.ShellQuote(b64(networkConfig)), storage.ShellQuote(b64(netplanConfig)),
+		ntpDetectShellSnippet())
+}
+
+// ntpDetectShellSnippet inspects $TMP/mnt (mounted target rootfs) to detect
+// whether the image uses chrony, systemd-timesyncd, or ntpd, and updates
+// `ntp_client: auto` in $TMP/seed/user-data accordingly. Distro-agnostic:
+// checks binaries and systemd .wants symlinks directly (no dpkg/rpm needed).
+func ntpDetectShellSnippet() string {
+	return `
+# Distro-agnostic NTP client detection when NTP servers are configured in user-data.
+# Checks installed binaries + enabled systemd units directly in the mounted rootfs
+# (no dpkg/rpm dependency; works on Ubuntu, Debian, Rocky, Alma, RHEL, SUSE).
+NTP_CLIENT_FINAL="none"
+if grep -q '^ntp:' "$TMP/seed/user-data"; then
+  OS_ID="unknown"
+  if [ -f "$TMP/mnt/etc/os-release" ]; then
+    OS_ID=$(awk -F= '/^(ID|VERSION_ID)=/{gsub(/"/,"",$2); printf "%s ", $2}' "$TMP/mnt/etc/os-release" 2>/dev/null | sed 's/ $//' || true)
+  fi
+  HAS_CHRONY=0
+  HAS_TIMESYNCD=0
+  HAS_NTPD=0
+  if [ -x "$TMP/mnt/usr/sbin/chronyd" ] || [ -x "$TMP/mnt/sbin/chronyd" ]; then
+    HAS_CHRONY=1
+  fi
+  if [ -x "$TMP/mnt/usr/lib/systemd/systemd-timesyncd" ] || [ -x "$TMP/mnt/lib/systemd/systemd-timesyncd" ]; then
+    HAS_TIMESYNCD=1
+  fi
+  if [ -x "$TMP/mnt/usr/sbin/ntpd" ] || [ -x "$TMP/mnt/sbin/ntpd" ]; then
+    HAS_NTPD=1
+  fi
+
+  EN_CHRONY=0
+  EN_TIMESYNCD=0
+  for u in \
+    "$TMP/mnt/etc/systemd/system/"*.wants/chrony.service \
+    "$TMP/mnt/etc/systemd/system/"*.wants/chronyd.service
+  do
+    if [ -L "$u" ] || [ -f "$u" ]; then
+      EN_CHRONY=1
+      break
+    fi
+  done
+  for u in "$TMP/mnt/etc/systemd/system/"*.wants/systemd-timesyncd.service; do
+    if [ -L "$u" ] || [ -f "$u" ]; then
+      EN_TIMESYNCD=1
+      break
+    fi
+  done
+
+  DETECTED_NTP="none"
+  if [ "$HAS_CHRONY" = "1" ] && [ "$HAS_TIMESYNCD" = "1" ]; then
+    if [ "$EN_TIMESYNCD" = "1" ] && [ "$EN_CHRONY" = "0" ]; then
+      DETECTED_NTP="systemd-timesyncd"
+    else
+      DETECTED_NTP="chrony"
+    fi
+  elif [ "$HAS_CHRONY" = "1" ]; then
+    DETECTED_NTP="chrony"
+  elif [ "$HAS_TIMESYNCD" = "1" ]; then
+    DETECTED_NTP="systemd-timesyncd"
+  elif [ "$HAS_NTPD" = "1" ]; then
+    DETECTED_NTP="ntpd"
+  fi
+
+  echo "NTP_TARGET_OS=${OS_ID:-unknown}"
+  echo "NTP_CLIENT_DETECTED=$DETECTED_NTP (chronyd=$HAS_CHRONY timesyncd=$HAS_TIMESYNCD ntpd=$HAS_NTPD enabled_chrony=$EN_CHRONY enabled_timesyncd=$EN_TIMESYNCD)"
+
+  if [ "$DETECTED_NTP" = "chrony" ] || [ "$DETECTED_NTP" = "systemd-timesyncd" ]; then
+    sed -i "s/^  ntp_client: auto$/  ntp_client: ${DETECTED_NTP}/" "$TMP/seed/user-data"
+    NTP_CLIENT_FINAL="$DETECTED_NTP"
+    echo "NTP_CLIENT_APPLIED=$NTP_CLIENT_FINAL"
+  elif [ "$DETECTED_NTP" = "ntpd" ]; then
+    NTP_CLIENT_FINAL="auto"
+    echo "NTP_CLIENT_APPLIED=auto (ntpd detected — letting cloud-init pick ntp/ntpsec)"
+  else
+    NTP_CLIENT_FINAL="auto"
+    echo "WARN: no NTP client (chronyd/systemd-timesyncd/ntpd) detected in image — keeping ntp_client: auto (cloud-init may attempt package install in air-gapped environments)"
+  fi
+fi
+`
 }
 
 func b64(s string) string {

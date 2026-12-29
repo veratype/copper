@@ -78,6 +78,10 @@ func (s *Server) parseNetBoxForm(r *http.Request, keepBlankPassword bool) (store
 				r.FormValue("map_prov_dns_primary"), r.FormValue("map_prov_dns_primary_key"),
 				r.FormValue("map_prov_dns_fallback"), r.FormValue("map_prov_dns_fallback_key"),
 			),
+			ProvisionedNTP: store.SetPrimaryFallback(
+				r.FormValue("map_prov_ntp_primary"), r.FormValue("map_prov_ntp_primary_key"),
+				r.FormValue("map_prov_ntp_fallback"), r.FormValue("map_prov_ntp_fallback_key"),
+			),
 			Labels: store.SetPrimaryFallback(
 				r.FormValue("map_labels_primary"), r.FormValue("map_labels_primary_key"),
 				r.FormValue("map_labels_fallback"), r.FormValue("map_labels_fallback_key"),
@@ -147,6 +151,7 @@ func netBoxResolvedToImportRow(line int, r netbox.ResolvedRow) (csvImportRow, er
 		ProvisionedIPCIDR:   strings.TrimSpace(r.ProvisionedIPCIDR),
 		ProvisionedGW:       strings.TrimSpace(r.ProvisionedGW),
 		ProvisionedDNS:      strings.TrimSpace(r.ProvisionedDNS),
+		ProvisionedNTP:      strings.TrimSpace(r.ProvisionedNTP),
 		Labels:              r.Labels,
 	}
 	if row.Username == "" || row.Password == "" {
@@ -179,7 +184,7 @@ func netBoxResolvedToImportRow(line int, r netbox.ResolvedRow) (csvImportRow, er
 		}
 		row.MAC = hw.String()
 	}
-	prov, err := parseProvisionedForm(row.ProvisionedHostname, row.ProvisionedIPCIDR, row.ProvisionedGW, row.ProvisionedDNS)
+	prov, err := parseProvisionedForm(row.ProvisionedHostname, row.ProvisionedIPCIDR, row.ProvisionedGW, row.ProvisionedDNS, row.ProvisionedNTP)
 	if err != nil {
 		return row, err
 	}
@@ -187,5 +192,6 @@ func netBoxResolvedToImportRow(line int, r netbox.ResolvedRow) (csvImportRow, er
 	row.ProvisionedIPCIDR = prov.IPCIDR
 	row.ProvisionedGW = prov.GW
 	row.ProvisionedDNS = prov.DNS
+	row.ProvisionedNTP = prov.NTP
 	return row, nil
 }

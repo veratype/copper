@@ -30,6 +30,7 @@ func enrichInventoryExportPayload(payload string, srv *store.Server) ([]byte, er
 	root["provisioned_ip_cidr"] = srv.ProvisionedIPCIDR
 	root["provisioned_gw"] = srv.ProvisionedGW
 	root["provisioned_dns"] = srv.ProvisionedDNS
+	root["provisioned_ntp"] = srv.ProvisionedNTP
 	labels := srv.Labels
 	if labels == nil {
 		labels = []string{}

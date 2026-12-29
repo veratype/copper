@@ -38,6 +38,7 @@ type NetBoxFieldMap struct {
 	ProvisionedIPCIDR   []NetBoxFieldSource `json:"provisioned_ip_cidr"`
 	ProvisionedGW       []NetBoxFieldSource `json:"provisioned_gw"`
 	ProvisionedDNS      []NetBoxFieldSource `json:"provisioned_dns"`
+	ProvisionedNTP      []NetBoxFieldSource `json:"provisioned_ntp"`
 	Labels              []NetBoxFieldSource `json:"labels"`
 }
 
@@ -77,6 +78,7 @@ func DefaultNetBoxFieldMap() NetBoxFieldMap {
 		},
 		ProvisionedGW:  []NetBoxFieldSource{{Kind: NetBoxSrcEmpty}},
 		ProvisionedDNS: []NetBoxFieldSource{{Kind: NetBoxSrcEmpty}},
+		ProvisionedNTP: []NetBoxFieldSource{{Kind: NetBoxSrcEmpty}},
 		Labels: []NetBoxFieldSource{
 			{Kind: NetBoxSrcTags},
 		},
@@ -116,6 +118,7 @@ func normalizeFieldMap(m NetBoxFieldMap) NetBoxFieldMap {
 	out.ProvisionedIPCIDR = normalizeSources(out.ProvisionedIPCIDR, def.ProvisionedIPCIDR)
 	out.ProvisionedGW = normalizeSources(out.ProvisionedGW, def.ProvisionedGW)
 	out.ProvisionedDNS = normalizeSources(out.ProvisionedDNS, def.ProvisionedDNS)
+	out.ProvisionedNTP = normalizeSources(out.ProvisionedNTP, def.ProvisionedNTP)
 	out.Labels = normalizeSources(out.Labels, def.Labels)
 	return out
 }

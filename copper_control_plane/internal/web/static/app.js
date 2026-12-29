@@ -218,7 +218,7 @@
           optBootHDD: true, optReboot: false,
           ciUser: "ubuntu", ciPass: "", ciHost: "",
           netMode: "dhcp", nicSelect: "by_name", netIface: "",
-          netCIDR: "", netGW: "", netDNS: "", grubExtra: "",
+          netCIDR: "", netGW: "", netDNS: "", ntpServers: "", grubExtra: "",
         },
         rowState: Object.create(null),
         provLog: [],
@@ -3044,7 +3044,7 @@
           name: "", chassis_id: "", endpoint: "", mac: "",
           username: "", password: "", insecure: true,
           labels: "", notes: "",
-          provisioned_hostname: "", provisioned_ip_cidr: "", provisioned_gw: "", provisioned_dns: "",
+          provisioned_hostname: "", provisioned_ip_cidr: "", provisioned_gw: "", provisioned_dns: "", provisioned_ntp: "",
           allLabels: Store.state.servers.allLabels.slice(),
         };
       }
@@ -3080,6 +3080,7 @@
                 '<label>Provisioned IP (CIDR)<input name="provisioned_ip_cidr" value="' + esc(d.provisioned_ip_cidr) + '" placeholder="10.0.0.20/24" spellcheck="false"></label>' +
                 '<label>Provisioned gateway<input name="provisioned_gw" value="' + esc(d.provisioned_gw) + '" placeholder="10.0.0.1" spellcheck="false"></label>' +
                 '<label>Provisioned DNS (comma-separated)<input name="provisioned_dns" value="' + esc(d.provisioned_dns) + '" placeholder="1.1.1.1, 8.8.8.8" spellcheck="false"></label>' +
+                '<label>Provisioned NTP servers (one per line or comma-separated)<textarea name="provisioned_ntp" rows="2" placeholder="10.0.0.10&#10;10.0.0.11" spellcheck="false">' + esc(d.provisioned_ntp) + "</textarea></label>" +
               "</fieldset>" +
               '<div class="actions"><button type="submit">Save</button>' +
                 '<a class="btn ghost" href="' + (editing ? ("/servers/" + id) : "/") + '" data-copper-nav>Cancel</a></div>' +
@@ -3119,6 +3120,7 @@
               provisioned_ip_cidr: d.provisioned_ip_cidr,
               provisioned_gw: d.provisioned_gw,
               provisioned_dns: d.provisioned_dns,
+              provisioned_ntp: d.provisioned_ntp,
             };
             showBusy("Saving server…");
             try {
@@ -3178,6 +3180,7 @@
             d.provisioned_ip_cidr = s.provisioned_ip_cidr || "";
             d.provisioned_gw = s.provisioned_gw || "";
             d.provisioned_dns = s.provisioned_dns || "";
+            d.provisioned_ntp = (s.provisioned_ntp || "").split(",").map(function (x) { return x.trim(); }).filter(Boolean).join("\n");
             d.allLabels = data.all_labels || [];
             if (mounted) render();
           })
@@ -3506,6 +3509,7 @@
         { field: "provisioned_ip_cidr", key: "provisioned_ip_cidr" },
         { field: "provisioned_gw", key: "provisioned_gw" },
         { field: "provisioned_dns", key: "provisioned_dns" },
+        { field: "provisioned_ntp", key: "provisioned_ntp" },
         { field: "labels", key: "labels" },
       ];
 
@@ -3600,7 +3604,7 @@
             '<p class="muted">Declared inventory only — rows are not assumed online. Bind later by <strong>Probe</strong> (Redfish with stored BMC credentials once a BMC IP is known) or by OOB DHCP on <code>copper_bmc</code> matching MAC / BMC IP. Until bound, Inventory / Boot / Virtual media / Reboot stay locked.</p>' +
             '<div class="panel stack"><h2>Import from CSV</h2>' +
               '<pre class="result">' + esc(st.csvSample) + "</pre>" +
-              '<p class="muted"><code>username</code> and <code>password</code> are required. Each row also needs <strong>at least one</strong> of <code>chassis_id</code>, <code>bmc_ip</code>, or <code>mac_address</code>. Optional Deploy fields: <code>provisioned_hostname</code>, <code>provisioned_ip_cidr</code>, <code>provisioned_gw</code>, <code>provisioned_dns</code> — when set, Deploy OS prefers them over the form.</p>' +
+              '<p class="muted"><code>username</code> and <code>password</code> are required. Each row also needs <strong>at least one</strong> of <code>chassis_id</code>, <code>bmc_ip</code>, or <code>mac_address</code>. Optional Deploy fields: <code>provisioned_hostname</code>, <code>provisioned_ip_cidr</code>, <code>provisioned_gw</code>, <code>provisioned_dns</code>, <code>provisioned_ntp</code> — when set, Deploy OS prefers them over the form.</p>' +
               '<form id="csv-import-form" class="stack"><label>CSV file<input type="file" id="csv-file" accept=".csv,text/csv" required></label><div><button type="submit">Import CSV</button></div></form>' +
             "</div>" +
             '<div class="panel stack"><h2>Import from NetBox</h2>' +
@@ -5394,7 +5398,7 @@
           optBootHDD: true, optReboot: false,
           ciUser: "ubuntu", ciPass: "", ciHost: "",
           netMode: "dhcp", nicSelect: "by_name", netIface: "",
-          netCIDR: "", netGW: "", netDNS: "", grubExtra: "",
+          netCIDR: "", netGW: "", netDNS: "", ntpServers: "", grubExtra: "",
         };
         st.rowState = Object.create(null);
         st.provLog = [];
@@ -5447,6 +5451,32 @@
       function pinnedDNS(idx) {
         var m = metaForIndex(idx);
         return (m && (m.provisioned_dns || "").trim()) ? m.provisioned_dns.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : [];
+      }
+      function parseNTPText(raw) {
+        var out = [], seen = {};
+        String(raw || "").replace(/\r\n?/g, "\n").split("\n").forEach(function (line) {
+          var t = line.trim();
+          if (!t || t.charAt(0) === "#") return;
+          var hash = t.indexOf("#");
+          if (hash >= 0) t = t.slice(0, hash).trim();
+          t.split(/[,;\s]+/).forEach(function (tok) {
+            tok = tok.trim();
+            if (!tok) return;
+            var k = tok.toLowerCase();
+            if (seen[k]) return;
+            seen[k] = true;
+            out.push(tok);
+          });
+        });
+        return out;
+      }
+      function pinnedNTP(idx) {
+        var m = metaForIndex(idx);
+        return (m && (m.provisioned_ntp || "").trim()) ? parseNTPText(m.provisioned_ntp) : [];
+      }
+      function effectiveNTP(idx) {
+        var p = pinnedNTP(idx);
+        return p.length ? p : parseNTPText(st.form.ntpServers);
       }
       function macForHost(id, ifaceName) {
         var list = st.nicsByServer[id] || [];
@@ -5546,9 +5576,37 @@
             var host = previewHostname(idx, nm), ad = previewAddress(idx);
             var ifn = mode === "data_nic" ? "(data NIC)" : (iface || "—");
             var mac = mode === "data_nic" ? "(per host)" : (macForHost(id, iface) || (batchMode() ? "(lookup)" : selMac) || "—");
-            return "<tr><td>" + idx + "</td><td>" + esc(nm) + "</td><td><code>" + esc(host) + "</code></td><td><code>" + esc(ifn) + "</code></td><td><code>" + esc(mac) + "</code></td><td>" + (ad ? ("<code>" + esc(ad) + "</code>") : "DHCP") + "</td></tr>";
+            var ntp = effectiveNTP(idx);
+            var ntpCell = ntp.length ? ("<code>" + esc(ntp.join(", ")) + "</code>") : '<span class="muted">default</span>';
+            return "<tr><td>" + idx + "</td><td>" + esc(nm) + "</td><td><code>" + esc(host) + "</code></td><td><code>" + esc(ifn) + "</code></td><td><code>" + esc(mac) + "</code></td><td>" + (ad ? ("<code>" + esc(ad) + "</code>") : "DHCP") + "</td><td>" + ntpCell + "</td></tr>";
           }).join("");
         }
+
+        var ntp1 = effectiveNTP(1);
+        var nlines;
+        if (ntp1.length) {
+          nlines = [
+            "# cloud-init user-data (ntp section) for " + firstName,
+            "ntp:",
+            "  enabled: true",
+            "  ntp_client: auto  # resolved to chrony or systemd-timesyncd on target rootfs",
+            "  pools: []",
+            "  servers:",
+          ];
+          ntp1.forEach(function (srv) {
+            nlines.push("    - " + (srv.indexOf(":") >= 0 ? ('"' + srv + '"') : srv));
+          });
+          if (batchMode()) {
+            var anyPinnedNTP = st.meta.some(function (m) { return !!(m && (m.provisioned_ntp || "").trim()); });
+            nlines.push(anyPinnedNTP ? "# Batch: per-server provisioned_ntp overrides shown in table above" : "# Batch: same NTP servers on every host");
+          }
+        } else {
+          var anyBatchNTP = batchMode() && st.meta.some(function (m) { return !!(m && (m.provisioned_ntp || "").trim()); });
+          nlines = anyBatchNTP
+            ? ["# No form NTP servers — hosts with provisioned_ntp still receive their own ntp: block (see table above)"]
+            : ["# (empty — NTP left unchanged; cloud-init ntp: block omitted)"];
+        }
+        if ($("ntpPreview")) $("ntpPreview").textContent = nlines.join("\n");
 
         var extra = grubExtraValue();
         var glines = [
@@ -5900,6 +5958,7 @@
             address_cidr: (st.form.netCIDR || "").trim(),
             gateway: (st.form.netGW || "").trim(),
             dns: (st.form.netDNS || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean),
+            ntp_servers: parseNTPText(st.form.ntpServers),
             grub_cmdline_extra: grubExtraValue(),
           },
         };
@@ -5930,7 +5989,7 @@
           for (; seen < lines.length; seen++) {
             var raw = lines[seen], cls = "";
             if (/\[error\]|ERROR:|WARN:|EFIBOOT_SKIP/i.test(raw)) cls = "error";
-            else if (/WRITE_OK|CIDATA_OK|GPT_OK|REIDENTIFY_OK|EFIBOOT_OK|GRUB_CMDLINE_OK|GRUB_UPDATE_OK|GRUB_CMDLINE_FINAL=|finished OK|preflight OK/i.test(raw)) cls = "ok";
+            else if (/WRITE_OK|CIDATA_OK|NTP_OK|NTP_CLIENT_DETECTED=|NTP_CLIENT_APPLIED=|GPT_OK|REIDENTIFY_OK|EFIBOOT_OK|GRUB_CMDLINE_OK|GRUB_UPDATE_OK|GRUB_CMDLINE_FINAL=|finished OK|preflight OK/i.test(raw)) cls = "ok";
             var dm = raw.match(/DOWNLOAD_PROGRESS\s+pct=(\d+)/);
             if (dm) {
               var pct = parseInt(dm[1], 10);
@@ -6068,7 +6127,7 @@
             "</div>" +
             '<div class="panel stack"><h2>3. cloud-init (cidata)</h2>' +
               '<p class="muted">Written into the installed root filesystem as NoCloud seed plus a netplan drop-in. Per-server <code>provisioned_*</code> inventory fields win over these form values when set.</p>' +
-              '<ul class="muted cidata-paths"><li><code>/var/lib/cloud/seed/nocloud/user-data</code> — users / hostname</li><li><code>/var/lib/cloud/seed/nocloud/meta-data</code> — instance-id</li><li><code>/var/lib/cloud/seed/nocloud/network-config</code> — netplan v2 (cloud-init NoCloud)</li><li><code>/etc/netplan/99-copper.yaml</code> — same network config (hard fallback)</li></ul>' +
+              '<ul class="muted cidata-paths"><li><code>/var/lib/cloud/seed/nocloud/user-data</code> — users / hostname / optional NTP (auto-detects <code>chrony</code> or <code>systemd-timesyncd</code>)</li><li><code>/var/lib/cloud/seed/nocloud/meta-data</code> — instance-id</li><li><code>/var/lib/cloud/seed/nocloud/network-config</code> — netplan v2 (cloud-init NoCloud)</li><li><code>/etc/netplan/99-copper.yaml</code> — same network config (hard fallback)</li></ul>' +
               '<pre id="netPreview" class="console net-preview" aria-live="polite"></pre>' +
               '<label>Username<input id="ciUser" type="text" autocomplete="username" placeholder="ubuntu" value="' + esc(f.ciUser) + '"></label>' +
               '<label>Password<input id="ciPass" type="password" autocomplete="new-password" value="' + esc(f.ciPass) + '"></label>' +
@@ -6088,7 +6147,10 @@
                 '<label>DNS (comma-separated)<input id="netDNS" type="text" value="' + esc(f.netDNS) + '" placeholder="1.1.1.1,8.8.8.8" spellcheck="false"></label>' +
               "</div>" +
               '<div class="actions"><button type="button" class="btn ghost" id="btnRefreshNICs">Refresh NICs</button></div>' +
-              '<div class="table-wrap" id="cidataPreviewWrap"><table class="prov-status"><thead><tr><th>#</th><th>Server</th><th>Hostname</th><th>Interface</th><th>MAC</th><th>Address</th></tr></thead><tbody id="cidataPreviewBody"></tbody></table></div>' +
+              '<div class="table-wrap" id="cidataPreviewWrap"><table class="prov-status"><thead><tr><th>#</th><th>Server</th><th>Hostname</th><th>Interface</th><th>MAC</th><th>Address</th><th>NTP</th></tr></thead><tbody id="cidataPreviewBody"></tbody></table></div>' +
+              '<label>NTP servers (optional, one per line)<textarea id="ciNTP" rows="3" spellcheck="false" placeholder="10.0.0.10&#10;10.0.0.11&#10;ntp.corp.local">' + esc(f.ntpServers) + "</textarea></label>" +
+              '<p class="muted">Optional. Accepts multiple lines (or comma-separated IPs/hostnames); blank lines and <code>#</code> comments are ignored. Works for both DHCP and Static IP. During inject, Copper detects whether the image uses <code>chrony</code> or <code>systemd-timesyncd</code> and logs the final cloud-init NTP config. Leave empty to keep image defaults.</p>' +
+              '<pre id="ntpPreview" class="console net-preview" aria-live="polite"></pre>' +
               '<label>Extra GRUB kernel parameters (optional)<textarea id="grubExtra" rows="2" spellcheck="false" placeholder="console=ttyS0,115200n8 intel_iommu=on">' + esc(f.grubExtra) + "</textarea></label>" +
               '<p class="muted">Appended to the cloud image’s existing <code>GRUB_CMDLINE_LINUX_DEFAULT</code> (never replaces). Same value for every host in a batch.</p>' +
               '<pre id="grubPreview" class="console net-preview" aria-live="polite"></pre>' +
@@ -6118,6 +6180,7 @@
         bindField("ciUser", "ciUser"); bindField("ciPass", "ciPass"); bindField("ciHost", "ciHost");
         bindField("netMode", "netMode"); bindField("netIface", "netIface");
         bindField("netCIDR", "netCIDR"); bindField("netGW", "netGW"); bindField("netDNS", "netDNS");
+        bindField("ciNTP", "ntpServers");
         bindField("grubExtra", "grubExtra");
         container.querySelectorAll('input[name="nicSelect"]').forEach(function (r) {
           r.addEventListener("change", function () {
@@ -6160,6 +6223,7 @@
               if (m0.provisioned_ip_cidr) { st.form.netMode = "static"; if (!st.form.netCIDR) st.form.netCIDR = m0.provisioned_ip_cidr; }
               if (m0.provisioned_gw && !st.form.netGW) st.form.netGW = m0.provisioned_gw;
               if (m0.provisioned_dns && !st.form.netDNS) st.form.netDNS = m0.provisioned_dns;
+              if (m0.provisioned_ntp && !st.form.ntpServers) st.form.ntpServers = parseNTPText(m0.provisioned_ntp).join("\n");
             }
           } catch (err) {
             if (err && err.status !== 401) Store.setBanner("", err.message || String(err));

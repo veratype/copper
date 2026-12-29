@@ -29,6 +29,7 @@ type ResolvedRow struct {
 	ProvisionedIPCIDR   string
 	ProvisionedGW       string
 	ProvisionedDNS      string
+	ProvisionedNTP      string
 	Labels              []string
 	Username            string
 	Password            string
@@ -64,6 +65,9 @@ func ResolveDevice(ctx DeviceContext, m store.NetBoxFieldMap, bmcUser, bmcPass s
 	}
 	if row.ProvisionedDNS, err = resolveString(ctx, m.ProvisionedDNS); err != nil {
 		return row, fmt.Errorf("provisioned_dns: %w", err)
+	}
+	if row.ProvisionedNTP, err = resolveString(ctx, m.ProvisionedNTP); err != nil {
+		return row, fmt.Errorf("provisioned_ntp: %w", err)
 	}
 	if labels, err := resolveLabels(ctx, m.Labels); err != nil {
 		return row, fmt.Errorf("labels: %w", err)

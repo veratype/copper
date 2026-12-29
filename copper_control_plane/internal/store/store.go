@@ -78,6 +78,7 @@ type Server struct {
 	ProvisionedIPCIDR   string // e.g. 10.0.0.20/24
 	ProvisionedGW       string
 	ProvisionedDNS      string // comma-separated
+	ProvisionedNTP      string // comma-separated IPs/hostnames (optional)
 	Status              string // declared | bound
 	Source              string // manual | import
 	CreatedAt           time.Time
@@ -119,6 +120,7 @@ CREATE TABLE IF NOT EXISTS servers (
   provisioned_ip_cidr TEXT NOT NULL DEFAULT '',
   provisioned_gw TEXT NOT NULL DEFAULT '',
   provisioned_dns TEXT NOT NULL DEFAULT '',
+  provisioned_ntp TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'bound',
   source TEXT NOT NULL DEFAULT 'manual',
   created_at TEXT NOT NULL,
@@ -175,6 +177,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_server ON jobs(server_id, created_at DESC);
 	_, _ = s.db.Exec(`ALTER TABLE servers ADD COLUMN provisioned_ip_cidr TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE servers ADD COLUMN provisioned_gw TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE servers ADD COLUMN provisioned_dns TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE servers ADD COLUMN provisioned_ntp TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`
 CREATE TABLE IF NOT EXISTS data_dhcp_leases (
   mac TEXT PRIMARY KEY NOT NULL,
@@ -562,7 +565,7 @@ func (s *Store) SaveLocalDHCPConfig(cfg copper_dhcp.Config) error {
 
 const serverSelect = `
 SELECT id, name, endpoint, username, password, insecure, mac, chassis_id, notes,
-  provisioned_hostname, provisioned_ip_cidr, provisioned_gw, provisioned_dns,
+  provisioned_hostname, provisioned_ip_cidr, provisioned_gw, provisioned_dns, provisioned_ntp,
   status, source, created_at, updated_at
 FROM servers`
 
@@ -683,12 +686,12 @@ func (s *Store) CreateServer(srv Server) (int64, error) {
 	}
 	res, err := s.db.Exec(`
 INSERT INTO servers(name, endpoint, username, password, insecure, mac, chassis_id, notes,
-  provisioned_hostname, provisioned_ip_cidr, provisioned_gw, provisioned_dns,
+  provisioned_hostname, provisioned_ip_cidr, provisioned_gw, provisioned_dns, provisioned_ntp,
   status, source, created_at, updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		srv.Name, srv.Endpoint, srv.Username, srv.Password, boolToInt(srv.Insecure),
 		srv.MAC, srv.ChassisID, srv.Notes,
-		srv.ProvisionedHostname, srv.ProvisionedIPCIDR, srv.ProvisionedGW, srv.ProvisionedDNS,
+		srv.ProvisionedHostname, srv.ProvisionedIPCIDR, srv.ProvisionedGW, srv.ProvisionedDNS, srv.ProvisionedNTP,
 		srv.Status, srv.Source, now, now)
 	if err != nil {
 		return 0, err
@@ -706,12 +709,12 @@ func (s *Store) UpdateServer(srv Server) error {
 	}
 	_, err := s.db.Exec(`
 UPDATE servers SET name=?, endpoint=?, username=?, password=?, insecure=?, mac=?, chassis_id=?, notes=?,
-  provisioned_hostname=?, provisioned_ip_cidr=?, provisioned_gw=?, provisioned_dns=?,
+  provisioned_hostname=?, provisioned_ip_cidr=?, provisioned_gw=?, provisioned_dns=?, provisioned_ntp=?,
   status=?, source=?, updated_at=?
 WHERE id=?`,
 		srv.Name, srv.Endpoint, srv.Username, srv.Password, boolToInt(srv.Insecure),
 		srv.MAC, srv.ChassisID, srv.Notes,
-		srv.ProvisionedHostname, srv.ProvisionedIPCIDR, srv.ProvisionedGW, srv.ProvisionedDNS,
+		srv.ProvisionedHostname, srv.ProvisionedIPCIDR, srv.ProvisionedGW, srv.ProvisionedDNS, srv.ProvisionedNTP,
 		srv.Status, srv.Source, now, srv.ID)
 	return err
 }
@@ -835,7 +838,7 @@ func scanServer(r rowScanner) (Server, error) {
 	var created, updated string
 	err := r.Scan(&srv.ID, &srv.Name, &srv.Endpoint, &srv.Username, &srv.Password,
 		&insecure, &srv.MAC, &srv.ChassisID, &srv.Notes,
-		&srv.ProvisionedHostname, &srv.ProvisionedIPCIDR, &srv.ProvisionedGW, &srv.ProvisionedDNS,
+		&srv.ProvisionedHostname, &srv.ProvisionedIPCIDR, &srv.ProvisionedGW, &srv.ProvisionedDNS, &srv.ProvisionedNTP,
 		&srv.Status, &srv.Source, &created, &updated)
 	if err != nil {
 		return srv, err

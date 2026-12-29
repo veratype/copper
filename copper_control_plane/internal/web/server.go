@@ -395,10 +395,10 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
-const csvSample = `chassis_id,bmc_ip,mac_address,username,password,provisioned_hostname,provisioned_ip_cidr,provisioned_gw,provisioned_dns,labels
-rack1-node3,,,admin,secret,node-03,10.0.0.13/24,10.0.0.1,"1.1.1.1, 8.8.8.8","prod;rack-1"
-,192.168.10.50,,root,changeme,,,,,gpu
-,,aa:bb:cc:dd:ee:01,ilo,password,,,,,
+const csvSample = `chassis_id,bmc_ip,mac_address,username,password,provisioned_hostname,provisioned_ip_cidr,provisioned_gw,provisioned_dns,provisioned_ntp,labels
+rack1-node3,,,admin,secret,node-03,10.0.0.13/24,10.0.0.1,"1.1.1.1, 8.8.8.8","10.0.0.10, 10.0.0.11","prod;rack-1"
+,192.168.10.50,,root,changeme,,,,,,gpu
+,,aa:bb:cc:dd:ee:01,ilo,password,,,,,,
 `
 
 func hostFromEndpoint(endpoint string) (string, error) {

@@ -14,6 +14,7 @@ func TestEnrichInventoryExportPayload(t *testing.T) {
 		ProvisionedIPCIDR:   "10.0.0.20/24",
 		ProvisionedGW:       "10.0.0.1",
 		ProvisionedDNS:      "1.1.1.1, 8.8.8.8",
+		ProvisionedNTP:      "10.0.0.10, 10.0.0.11",
 		Labels:              []string{"prod", "gpu", "rack-1"},
 	}
 	raw := `{
@@ -40,6 +41,9 @@ func TestEnrichInventoryExportPayload(t *testing.T) {
 	if root["provisioned_dns"] != "1.1.1.1, 8.8.8.8" {
 		t.Fatalf("dns %v", root["provisioned_dns"])
 	}
+	if root["provisioned_ntp"] != "10.0.0.10, 10.0.0.11" {
+		t.Fatalf("ntp %v", root["provisioned_ntp"])
+	}
 	labels, ok := root["labels"].([]any)
 	if !ok || len(labels) != 3 {
 		t.Fatalf("labels %v", root["labels"])
@@ -65,7 +69,7 @@ func TestEnrichInventoryExportPayloadEmptyFields(t *testing.T) {
 	if err := json.Unmarshal(out, &root); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"provisioned_hostname", "provisioned_ip_cidr", "provisioned_gw", "provisioned_dns"} {
+	for _, k := range []string{"provisioned_hostname", "provisioned_ip_cidr", "provisioned_gw", "provisioned_dns", "provisioned_ntp"} {
 		if _, ok := root[k]; !ok {
 			t.Fatalf("missing key %s", k)
 		}

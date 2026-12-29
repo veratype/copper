@@ -35,6 +35,7 @@ type apiServer struct {
 	ProvisionedIPCIDR   string               `json:"provisioned_ip_cidr"`
 	ProvisionedGW       string               `json:"provisioned_gw"`
 	ProvisionedDNS      string               `json:"provisioned_dns"`
+	ProvisionedNTP      string               `json:"provisioned_ntp"`
 	Status              string               `json:"status"`
 	Source              string               `json:"source"`
 }
@@ -60,6 +61,7 @@ func toAPIServer(srv store.Server) apiServer {
 		ProvisionedIPCIDR:   srv.ProvisionedIPCIDR,
 		ProvisionedGW:       srv.ProvisionedGW,
 		ProvisionedDNS:      srv.ProvisionedDNS,
+		ProvisionedNTP:      srv.ProvisionedNTP,
 		Status:              srv.Status,
 		Source:              srv.Source,
 	}
@@ -182,6 +184,7 @@ type apiServerUpsertBody struct {
 	ProvisionedIPCIDR   string `json:"provisioned_ip_cidr"`
 	ProvisionedGW       string `json:"provisioned_gw"`
 	ProvisionedDNS      string `json:"provisioned_dns"`
+	ProvisionedNTP      string `json:"provisioned_ntp"`
 }
 
 func (s *Server) handleAPIServerCreate(w http.ResponseWriter, r *http.Request) {
@@ -217,7 +220,7 @@ func (s *Server) handleAPIServerCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	srv.MAC = mac
-	prov, err := parseProvisionedForm(body.ProvisionedHostname, body.ProvisionedIPCIDR, body.ProvisionedGW, body.ProvisionedDNS)
+	prov, err := parseProvisionedForm(body.ProvisionedHostname, body.ProvisionedIPCIDR, body.ProvisionedGW, body.ProvisionedDNS, body.ProvisionedNTP)
 	if err != nil {
 		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -226,6 +229,7 @@ func (s *Server) handleAPIServerCreate(w http.ResponseWriter, r *http.Request) {
 	srv.ProvisionedIPCIDR = prov.IPCIDR
 	srv.ProvisionedGW = prov.GW
 	srv.ProvisionedDNS = prov.DNS
+	srv.ProvisionedNTP = prov.NTP
 
 	if srv.Name == "" || srv.Username == "" || srv.Password == "" {
 		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Name, username and password are required"})
@@ -322,7 +326,7 @@ func (s *Server) handleAPIServerUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	srv.MAC = mac
-	prov, err := parseProvisionedForm(body.ProvisionedHostname, body.ProvisionedIPCIDR, body.ProvisionedGW, body.ProvisionedDNS)
+	prov, err := parseProvisionedForm(body.ProvisionedHostname, body.ProvisionedIPCIDR, body.ProvisionedGW, body.ProvisionedDNS, body.ProvisionedNTP)
 	if err != nil {
 		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -331,6 +335,7 @@ func (s *Server) handleAPIServerUpdate(w http.ResponseWriter, r *http.Request) {
 	srv.ProvisionedIPCIDR = prov.IPCIDR
 	srv.ProvisionedGW = prov.GW
 	srv.ProvisionedDNS = prov.DNS
+	srv.ProvisionedNTP = prov.NTP
 
 	if srv.Name == "" || srv.Username == "" {
 		s.writeAPIJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Name and username are required"})
@@ -761,6 +766,7 @@ func (s *Server) handleAPIDeployMeta(w http.ResponseWriter, r *http.Request) {
 		ProvisionedIPCIDR   string   `json:"provisioned_ip_cidr,omitempty"`
 		ProvisionedGW       string   `json:"provisioned_gw,omitempty"`
 		ProvisionedDNS      string   `json:"provisioned_dns,omitempty"`
+		ProvisionedNTP      string   `json:"provisioned_ntp,omitempty"`
 	}
 	metas := make([]srvMeta, 0, len(ids))
 	for _, id := range ids {
@@ -802,6 +808,7 @@ func (s *Server) handleAPIDeployMeta(w http.ResponseWriter, r *http.Request) {
 			ProvisionedIPCIDR:   srv.ProvisionedIPCIDR,
 			ProvisionedGW:       srv.ProvisionedGW,
 			ProvisionedDNS:      srv.ProvisionedDNS,
+			ProvisionedNTP:      srv.ProvisionedNTP,
 		})
 	}
 	type apiMediaFile struct {

@@ -13,7 +13,7 @@ import (
 // CSV columns (header required, order flexible):
 //
 //	chassis_id,bmc_ip,mac_address,username,password,
-//	provisioned_hostname,provisioned_ip_cidr,provisioned_gw,provisioned_dns,labels
+//	provisioned_hostname,provisioned_ip_cidr,provisioned_gw,provisioned_dns,provisioned_ntp,labels
 //
 // username + password required; at least one of chassis_id, bmc_ip, mac_address.
 // Provisioned OS network and labels columns are optional.
@@ -31,6 +31,7 @@ type csvImportRow struct {
 	ProvisionedIPCIDR   string
 	ProvisionedGW       string
 	ProvisionedDNS      string
+	ProvisionedNTP      string
 	Labels              []string
 }
 
@@ -98,6 +99,7 @@ func mapCSVHeader(header []string) (map[string]int, error) {
 		"provisioned_ip_cidr":  true,
 		"provisioned_gw":       true,
 		"provisioned_dns":      true,
+		"provisioned_ntp":      true,
 		"labels":               true,
 	}
 	col := map[string]int{}
@@ -203,6 +205,7 @@ func validateCSVRow(line int, rec []string, col map[string]int) (csvImportRow, e
 		fieldAt(rec, col, "provisioned_ip_cidr"),
 		fieldAt(rec, col, "provisioned_gw"),
 		fieldAt(rec, col, "provisioned_dns"),
+		fieldAt(rec, col, "provisioned_ntp"),
 	)
 	if err != nil {
 		return row, err
@@ -211,6 +214,7 @@ func validateCSVRow(line int, rec []string, col map[string]int) (csvImportRow, e
 	row.ProvisionedIPCIDR = prov.IPCIDR
 	row.ProvisionedGW = prov.GW
 	row.ProvisionedDNS = prov.DNS
+	row.ProvisionedNTP = prov.NTP
 	labels, err := store.ParseLabelList(fieldAt(rec, col, "labels"))
 	if err != nil {
 		return row, err
@@ -319,6 +323,7 @@ func serverFromImportRow(row csvImportRow, source, notes string) store.Server {
 		ProvisionedIPCIDR:   row.ProvisionedIPCIDR,
 		ProvisionedGW:       row.ProvisionedGW,
 		ProvisionedDNS:      row.ProvisionedDNS,
+		ProvisionedNTP:      row.ProvisionedNTP,
 		Status:              store.StatusDeclared,
 		Source:              source,
 		Notes:               notes,
@@ -354,6 +359,9 @@ func mergeImportInto(existing *store.Server, row csvImportRow) *store.Server {
 	}
 	if row.ProvisionedDNS != "" {
 		srv.ProvisionedDNS = row.ProvisionedDNS
+	}
+	if row.ProvisionedNTP != "" {
+		srv.ProvisionedNTP = row.ProvisionedNTP
 	}
 	if srv.Source == "" {
 		srv.Source = store.SourceImport

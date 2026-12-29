@@ -79,6 +79,13 @@ func preferProvisionedNetwork(c provision.Cidata, srv *store.Server, index int, 
 			c.DNS = splitProvisionedDNS(pinned)
 		}
 	}
+	if pinned := strings.TrimSpace(srv.ProvisionedNTP); pinned != "" {
+		ntpList, err := provision.ParseNTPList(pinned)
+		if err != nil {
+			return c, fmt.Errorf("provisioned_ntp: %w", err)
+		}
+		c.NTPServers = ntpList
+	}
 	return c, nil
 }
 
